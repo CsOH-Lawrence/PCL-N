@@ -3,8 +3,9 @@
  * Minecraft 版本元数据：版本清单、版本 JSON 继承合并、规则判定、依赖库解析、资源索引。
  */
 const path = require('path');
-const { fetchJson, versionJsonUrls, candidates } = require('./http');
-const { paths } = require('./paths');
+const os = require('os');
+const { fetchJson, versionJsonUrls, candidates, orderUrls } = require('./http');
+const { paths, versionDir, isSafeId } = require('./paths');
 const { readJsonSync, exists } = require('./fsutil');
 const { createLogger } = require('./log');
 
@@ -17,8 +18,9 @@ let manifestCache = { at: 0, data: null };
 
 async function getVersionManifest(force = false) {
     if (!force && manifestCache.data && Date.now() - manifestCache.at < 10 * 60 * 1000) return manifestCache.data;
-    const data = await fetchJson(OFFICIAL_MANIFEST, {
-        urls: [OFFICIAL_MANIFEST, MIRROR_MANIFEST],
+    const urls = orderUrls(OFFICIAL_MANIFEST, MIRROR_MANIFEST);
+    const data = await fetchJson(urls[0], {
+        urls,
         retries: 3,
         timeoutMs: 15000,
     });
@@ -36,12 +38,13 @@ async function fetchVersionJson(id) {
     const manifest = await getVersionManifest().catch(() => null);
     const entry = manifest ? findManifestVersion(manifest, id) : null;
     const urls = versionJsonUrls(id, entry?.url || null);
-    // 未在清单中的（如加载器版本）只尝试镜像
+    if (!urls.length) throw new Error('找不到版本元数据: ' + id);
     return fetchJson(urls[0], { urls, retries: 2, timeoutMs: 20000 });
 }
 
 function localVersionJson(id) {
-    const file = path.join(paths.versionsDir, id, id + '.json');
+    if (!isSafeId(id)) return null;
+    const file = path.join(versionDir(id), id + '.json');
     if (!exists(file)) return null;
     const json = readJsonSync(file);
     if (!json) return null;
@@ -54,13 +57,13 @@ function getInstalledVersionJson(id) {
 }
 
 /**
- * 合并继承版本（vanilla inheritsFrom、Fabric/Forge profile 的 inheritsFrom）
- * 规则参考官方启动器：libraries/arguments 父在前，标量子覆盖。
+ * 合并继承版本（vanilla inheritsFrom、Fabric/Forge/NeoForge profile 的 inheritsFrom）
+ * libraries 子在前以让加载器覆盖原版库，arguments 父在前，标量子覆盖。
  */
 function mergeVersionJson(child, parent) {
     const out = { ...parent, ...child };
     delete out.inheritsFrom;
-    out.libraries = [...(parent.libraries || []), ...(child.libraries || [])];
+    out.libraries = [...(child.libraries || []), ...(parent.libraries || [])];
     if (parent.arguments || child.arguments) {
         const p = parent.arguments || {};
         const c = child.arguments || {};
@@ -81,20 +84,30 @@ function mergeVersionJson(child, parent) {
     if (!child.type && parent.type) out.type = parent.type;
     if (!child.releaseTime && parent.releaseTime) out.releaseTime = parent.releaseTime;
     if (!child.assets && parent.assets) out.assets = parent.assets;
-    // jar 指向继承的客户端 jar
-    out.jar = child.jar || parent.jar || child.inheritsFrom || parent.id || child.id;
+    if (!child.logging && parent.logging) out.logging = parent.logging;
+    // 客户端 jar：优先保留含 client 下载的根版本 jar（兼容 3 层及以上继承链）
+    const childHasClient = !!child.downloads?.client?.url;
+    const parentHasClient = !!parent.downloads?.client?.url;
+    if (childHasClient) out.jar = child.jar || child.id;
+    else if (parentHasClient) out.jar = parent.jar || parent.id;
+    else if (child.jar) out.jar = child.jar;
+    else if (parent.jar) out.jar = parent.jar;
+    else if (!parent.inheritsFrom) out.jar = parent.id || child.id;
+    else delete out.jar;
+    out.minecraftVersion = child.minecraftVersion || parent.minecraftVersion
+        || (/^\d/.test(parent.id || '') ? String(parent.id).split(/[-_ ]/)[0] : '');
     out.id = child.id || parent.id;
     return out;
 }
 
 /**
  * 递归解析版本 JSON（自动向上查找本地 & 远程的父版本）
- * 返回 { json, chain: [id...] }
+ * 返回 { json, chain: [raw...], chainIds: [id...] }
  */
 async function resolveVersionJson(id) {
     const rawChain = [];
     const chainIds = [];
-    const seen = new Set();
+    const seen = new Set([id]);
     let current = localVersionJson(id);
     if (!current) current = await fetchVersionJson(id);
     rawChain.push(current);
@@ -102,6 +115,7 @@ async function resolveVersionJson(id) {
     let merged = current;
     let parentId = current.inheritsFrom;
     while (parentId && !seen.has(parentId)) {
+        if (!isSafeId(parentId)) throw new Error('非法的父版本 ID: ' + parentId);
         seen.add(parentId);
         let parent = localVersionJson(parentId);
         if (!parent) parent = await fetchVersionJson(parentId);
@@ -115,27 +129,41 @@ async function resolveVersionJson(id) {
     return { json: merged, chain: rawChain, chainIds, raw: current };
 }
 
-/** 解析依赖库坐标  net.fabricmc:fabric-loader:0.16.5 → net/fabricmc/fabric-loader/0.16.5/fabric-loader-0.16.5.jar */
+/** 解析依赖库坐标  net.fabricmc:fabric-loader:0.16.5[:classifier][@ext] */
 function mavenToPath(name, ext = 'jar') {
-    const parts = String(name).split(':');
+    const [coord, explicitExt] = String(name).split('@');
+    const finalExt = explicitExt || ext;
+    const parts = coord.split(':');
     if (parts.length < 3) return null;
     const [group, artifact, version] = parts;
     const classifier = parts[3] ? '-' + parts[3] : '';
-    return `${group.replace(/\./g, '/')}/${artifact}/${version}/${artifact}-${version}${classifier}.${ext}`;
+    return `${group.replace(/\./g, '/')}/${artifact}/${version}/${artifact}-${version}${classifier}.${finalExt}`;
+}
+
+/** 提取 Maven 去重键 group:artifact[:classifier]（忽略 version） */
+function mavenArtifactKey(name) {
+    if (!name) return null;
+    const [coord] = String(name).split('@');
+    const parts = coord.split(':');
+    if (parts.length < 3) return null;
+    return `${parts[0]}:${parts[1]}${parts[3] ? ':' + parts[3] : ''}`;
 }
 
 function getLibraryArtifact(lib) {
-    if (lib.downloads?.artifact) {
+    if (lib.downloads) {
+        if (!lib.downloads.artifact) return null; // 仅含 classifiers 的原生库，无主 JAR
         const a = lib.downloads.artifact;
-        return { path: a.path || mavenToPath(lib.name), url: a.url, size: a.size, sha1: a.sha1 };
+        return { path: a.path || mavenToPath(lib.name), url: a.url || '', size: a.size || 0, sha1: a.sha1 || null };
     }
     if (lib.name && lib.url) {
         const p = mavenToPath(lib.name);
+        if (!p) return null;
         const base = lib.url.endsWith('/') ? lib.url : lib.url + '/';
         return { path: p, url: base + p, size: 0, sha1: null };
     }
     if (lib.name) {
         const p = mavenToPath(lib.name);
+        if (!p) return null;
         return { path: p, url: `https://libraries.minecraft.net/${p}`, size: 0, sha1: null };
     }
     return null;
@@ -152,14 +180,22 @@ function evaluateRules(rules, features = {}) {
     return allowed;
 }
 
+function normalizeArch(arch) {
+    const a = String(arch || '').toLowerCase();
+    if (a === 'x64' || a === 'amd64' || a === 'x86_64') return 'x86_64';
+    if (a === 'ia32' || a === 'x86' || a === 'i386' || a === 'i686') return 'x86';
+    if (a === 'arm64' || a === 'aarch64') return 'arm64';
+    return a;
+}
+
 function ruleMatches(rule, features) {
     if (rule.os) {
         const name = { win32: 'windows', darwin: 'osx' }[process.platform] || process.platform;
-        const arch = process.arch === 'x64' ? 'x86_64' : process.arch === 'ia32' ? 'x86' : process.arch;
+        const arch = normalizeArch(process.arch);
         if (rule.os.name && rule.os.name !== name) return false;
-        if (rule.os.arch && rule.os.arch !== arch) return false;
+        if (rule.os.arch && normalizeArch(rule.os.arch) !== arch) return false;
         if (rule.os.version) {
-            try { if (!new RegExp(rule.os.version).test(require('os').release())) return false; } catch { /* ignore */ }
+            try { if (!new RegExp(rule.os.version).test(os.release())) return false; } catch { /* ignore */ }
         }
     }
     if (rule.features) {
@@ -173,41 +209,50 @@ function ruleMatches(rule, features) {
 
 /**
  * 解析依赖库列表 → classpath + natives，并生成下载计划。
- * @returns {{ classpath: string[], nativeJars: {path:string,url:string,size:number,sha1:string}[], downloads: object[] }}
+ * 调用方应保证 libraries 按子（加载器）在前、父（原版）在后排序，以便按 Maven 坐标去重。
  */
 function resolveLibraries(libraries, env = {}) {
     const features = env.features || {};
     const classpath = [];
     const natives = [];
     const downloads = [];
-    const seen = new Set();
+    const seenPaths = new Set();
+    const seenArtifacts = new Set();
+    const seenNatives = new Set();
     for (const lib of libraries) {
         if (!evaluateRules(lib.rules, features)) continue;
-        // 带 natives 的老式库：主 jar 用于 classpath，natives classifier 单独解压
+        // 带 natives 的老式库：仅提取匹配当前平台的 classifier
         if (lib.natives) {
             const map = lib.natives;
             const osKey = { win32: 'windows', darwin: 'osx' }[process.platform] || process.platform;
-            let classifier = map[osKey] || map.windows;
+            let classifier = map[osKey];
             if (classifier) {
                 classifier = classifier.replace('${arch}', process.arch === 'ia32' ? '32' : '64');
                 const dl = lib.downloads?.classifiers?.[classifier];
-                if (dl) {
-                    natives.push({ path: dl.path, url: dl.url, size: dl.size, sha1: dl.sha1 });
-                } else {
+                let nat = null;
+                if (dl && dl.path) {
+                    nat = { path: dl.path, url: dl.url || '', size: dl.size || 0, sha1: dl.sha1 || null, extract: lib.extract || null };
+                } else if (lib.name) {
                     const p = mavenToPath(lib.name, 'jar')?.replace(/\.jar$/, `-${classifier}.jar`);
                     const base = lib.url || 'https://libraries.minecraft.net/';
-                    if (p) natives.push({ path: p, url: base.endsWith('/') ? base + p : base + '/' + p, size: 0, sha1: null });
+                    if (p) nat = { path: p, url: base.endsWith('/') ? base + p : base + '/' + p, size: 0, sha1: null, extract: lib.extract || null };
+                }
+                if (nat && !seenNatives.has(nat.path)) {
+                    seenNatives.add(nat.path);
+                    natives.push(nat);
                 }
             }
         }
         const art = getLibraryArtifact(lib);
         if (art && art.path) {
-            if (!seen.has(art.path)) {
-                seen.add(art.path);
-                downloads.push(art);
-                classpath.push(art.path);
-            }
-        } else if (lib.name && !lib.natives) {
+            const artKey = mavenArtifactKey(lib.name);
+            if (artKey && seenArtifacts.has(artKey)) continue;
+            if (seenPaths.has(art.path)) continue;
+            if (artKey) seenArtifacts.add(artKey);
+            seenPaths.add(art.path);
+            if (art.url) downloads.push(art);
+            classpath.push(art.path);
+        } else if (lib.name && !lib.natives && !lib.downloads) {
             log.debug('无法解析依赖库 ' + lib.name);
         }
     }
@@ -220,6 +265,15 @@ function assetObjectPath(hash) {
 
 function assetUrl(hash) {
     return `https://resources.download.minecraft.net/${assetObjectPath(hash)}`;
+}
+
+function inferMcVersion(json) {
+    if (json.minecraftVersion) return json.minecraftVersion;
+    if (json.jar && /^\d+\.\d+/.test(json.jar)) return String(json.jar).split(/[-_ ]/)[0];
+    const id = String(json.id || '');
+    if (/^\d+\.\d+/.test(id)) return id.split(/[-_ ]/)[0];
+    const tail = id.match(/(\d+\.\d+(?:\.\d+)?)$/);
+    return tail ? tail[1] : '';
 }
 
 /** 版本描述（用于界面显示） */
@@ -242,13 +296,13 @@ function describeVersion(json) {
         assets: json.assets || 'legacy',
         loader,
         loaderVersion: json.loaderVersion || '',
-        minecraftVersion: json.minecraftVersion || (/^\d/.test(json.id || '') ? String(json.id).split(/[-_ ]/)[0] : ''),
+        minecraftVersion: inferMcVersion(json),
     };
 }
 
 module.exports = {
     getVersionManifest, findManifestVersion, fetchVersionJson, resolveVersionJson,
-    mergeVersionJson, mavenToPath, getLibraryArtifact, evaluateRules, resolveLibraries,
+    mergeVersionJson, mavenToPath, mavenArtifactKey, getLibraryArtifact, evaluateRules, resolveLibraries,
     assetObjectPath, assetUrl, describeVersion, localVersionJson, getInstalledVersionJson,
     OFFICIAL_MANIFEST, MIRROR_MANIFEST, candidates,
 };

@@ -9,7 +9,7 @@ const os = require('os');
 const { execFile } = require('child_process');
 const { paths } = require('./paths');
 const { downloadFile, fetchJson } = require('./http');
-const { ensureDirAsync, isFile, listDir, exists, removeSync } = require('./fsutil');
+const { ensureDirAsync, isFile, listDir, exists, removeSync, runPool } = require('./fsutil');
 const { createLogger } = require('./log');
 
 const log = createLogger('java');
@@ -28,7 +28,8 @@ function runCapture(exe, args, timeout = 8000) {
 /** 解析 "java -XshowSettings:properties -version" 输出 */
 function parseJavaOutput(text) {
     const get = (key) => {
-        const m = text.match(new RegExp(`${key}\\s*=\\s*(.+)`));
+        const escaped = key.replace(/\./g, '\\.');
+        const m = text.match(new RegExp(`^\\s*${escaped}\\s*=\\s*(.+)$`, 'm'));
         return m ? m[1].trim() : '';
     };
     const versionStr = get('java.version') || (text.match(/version "([^"]+)"/) || [])[1] || '';
@@ -49,17 +50,20 @@ function parseJavaOutput(text) {
 
 async function inspectJava(javaExe) {
     if (!isFile(javaExe)) return null;
-    const { stdout, stderr, err } = await runCapture(javaExe, ['-XshowSettings:properties', '-version']);
+    let realExe = javaExe;
+    try { realExe = fs.realpathSync(javaExe); } catch { /* ignore */ }
+    const { stdout, stderr, err } = await runCapture(realExe, ['-XshowSettings:properties', '-version']);
     if (err && err.code === 'ENOENT') return null;
     const info = parseJavaOutput(stdout + '\n' + stderr);
     if (!info.major) return null;
+    const is64 = /64/.test(info.arch) || /x86_64|amd64|aarch64|arm64/i.test(info.arch);
     return {
-        path: javaExe,
-        home: path.dirname(path.dirname(javaExe)),
+        path: realExe,
+        home: path.dirname(path.dirname(realExe)),
         ...info,
-        bits: /64/.test(info.arch) ? 64 : 32,
-        is64: /64/.test(info.arch) || /x86_64|amd64/i.test(info.arch),
-        source: 'system',
+        bits: is64 ? 64 : 32,
+        is64,
+        source: realExe.startsWith(paths.javaDir) ? 'bundled' : 'system',
     };
 }
 
@@ -129,15 +133,21 @@ async function scanRegistry() {
     return found;
 }
 
-/** 扫描启动器自带的 Java（数据目录 java/） */
+/** 扫描启动器自带的 Java（数据目录 java/，支持 2 层嵌套如 jre-17-x64/jdk-17.../bin） */
 async function scanBundled() {
     const base = paths.javaDir;
     const found = [];
     if (!exists(base)) return found;
     for (const e of await listDir(base)) {
         if (!e.isDirectory()) continue;
-        const exe = findJavaInDir(path.join(base, e.name));
+        const first = path.join(base, e.name);
+        const exe = findJavaInDir(first);
         if (exe) found.push(exe);
+        for (const sub of await listDir(first)) {
+            if (!sub.isDirectory()) continue;
+            const exe2 = findJavaInDir(path.join(first, sub.name));
+            if (exe2) found.push(exe2);
+        }
     }
     return found;
 }
@@ -145,11 +155,16 @@ async function scanBundled() {
 function whichJava() {
     const name = process.platform === 'win32' ? 'java.exe' : 'java';
     const exts = process.platform === 'win32' ? (process.env.PATHEXT || '.EXE').split(';') : [''];
-    for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    for (const rawDir of (process.env.PATH || '').split(path.delimiter)) {
+        const dir = rawDir.trim().replace(/^"|"$/g, '');
         if (!dir) continue;
         for (const ext of exts) {
             const p = path.join(dir, name.replace(/\.exe$/i, ext.toLowerCase()));
-            if (isFile(p)) return p;
+            if (!isFile(p)) continue;
+            if (process.platform !== 'win32') {
+                try { fs.accessSync(p, fs.constants.X_OK); } catch { continue; }
+            }
+            return p;
         }
     }
     return null;
@@ -159,6 +174,11 @@ function whichJava() {
 async function detectJava(force = false) {
     if (!force && Date.now() - cache.at < CACHE_TTL && cache.list.length) return cache.list;
     const bases = [];
+    const directCandidates = [];
+    if (process.env.JAVA_HOME) {
+        const exe = findJavaInDir(process.env.JAVA_HOME.trim().replace(/^"|"$/g, ''));
+        if (exe) directCandidates.push(exe);
+    }
     if (process.platform === 'win32') {
         for (const envk of ['ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432']) {
             const root = process.env[envk];
@@ -170,30 +190,37 @@ async function detectJava(force = false) {
         if (process.env.LOCALAPPDATA) bases.push(path.join(process.env.LOCALAPPDATA, 'Programs'));
         if (process.env.USERPROFILE) bases.push(path.join(process.env.USERPROFILE, '.jdks'));
     } else {
-        bases.push('/usr/lib/jvm', '/Library/Java/JavaVirtualMachines', path.join(os.homedir(), '.jdks'));
+        bases.push(
+            '/usr/lib/jvm',
+            '/Library/Java/JavaVirtualMachines',
+            '/opt/homebrew/opt',
+            '/usr/local/opt',
+            path.join(os.homedir(), '.jdks'),
+            path.join(os.homedir(), '.sdkman', 'candidates', 'java'),
+        );
     }
     const [dirs, registry, bundled, pathJava] = await Promise.all([
         scanDirs(bases), scanRegistry(), scanBundled(), Promise.resolve(whichJava()),
     ]);
-    const all = [...new Set([...dirs, ...registry, ...bundled, ...(pathJava ? [pathJava] : [])])];
+    const all = [...new Set([...directCandidates, ...bundled, ...dirs, ...registry, ...(pathJava ? [pathJava] : [])])];
     const infos = [];
-    for (const exe of all) {
+    await runPool(all, 6, async (exe) => {
         const info = await inspectJava(exe).catch(() => null);
         if (info) infos.push(info);
-    }
+    });
     const seen = new Set();
     const list = infos.filter((i) => {
         const key = path.resolve(i.home || i.path).toLowerCase();
         if (seen.has(key)) return false;
         seen.add(key);
         return true;
-    }).sort((a, b) => b.major - a.major);
+    }).sort((a, b) => b.major - a.major || (b.is64 ? 1 : 0) - (a.is64 ? 1 : 0));
     cache = { at: Date.now(), list };
     log.info(`检测到 ${list.length} 个 Java 运行时: ` + list.map((i) => i.major).join(', '));
     return list;
 }
 
-/** 根据所需主版本挑选 Java */
+/** 根据所需主版本挑选 Java（不会错误降级到不兼容的低版本，Java 8 也不盲目升级到 9+） */
 async function findJava(requiredMajor, preferredPath) {
     if (preferredPath && preferredPath !== 'auto') {
         const info = await inspectJava(preferredPath).catch(() => null);
@@ -203,10 +230,21 @@ async function findJava(requiredMajor, preferredPath) {
     if (!list.length) return null;
     const exact = list.filter((j) => j.major === requiredMajor);
     if (exact.length) return exact.find((j) => j.is64) || exact[0];
-    const higher = list.filter((j) => j.major > requiredMajor).sort((a, b) => a.major - b.major);
-    if (higher.length) return higher[0];
-    const lower = list.filter((j) => j.major < requiredMajor).sort((a, b) => b.major - a.major);
-    return lower[0] || null;
+    // Minecraft <= 1.16.5 需要 Java 8，高版本 Java (9+) 存在 URLClassLoader 破坏性变更
+    if (requiredMajor <= 8) return null;
+    // 1.17+ 允许向上兼容更高版本，优先 64 位且最接近目标主版本
+    const higher = list.filter((j) => j.major > requiredMajor)
+        .sort((a, b) => (a.major - b.major) || ((b.is64 ? 1 : 0) - (a.is64 ? 1 : 0)));
+    return higher[0] || null;
+}
+
+function extractTarGz(archive, destDir) {
+    return new Promise((resolve, reject) => {
+        execFile('tar', ['-xzf', archive, '-C', destDir], { timeout: 120000 }, (err, _out, stderr) => {
+            if (err) reject(new Error('解压 tar.gz 失败: ' + (stderr || err.message)));
+            else resolve();
+        });
+    });
 }
 
 /** 下载 Java（Adoptium Temurin JRE），返回 java 可执行文件路径 */
@@ -216,50 +254,58 @@ async function downloadJava(major, opts = {}) {
     const os_ = process.platform === 'win32' ? 'windows' : process.platform === 'darwin' ? 'mac' : 'linux';
     const api = `https://api.adoptium.net/v3/assets/latest/${major}/hotspot?architecture=${arch}&image_type=jre&os=${os_}&vendor=eclipse`;
     if (task) { task.phase = 'meta'; task.detail = '正在获取 Java 下载信息…'; task.touch(); }
-    const assets = await fetchJson(api, { retries: 3, timeoutMs: 20000 });
+    const assets = await fetchJson(api, { retries: 3, timeoutMs: 20000, signal });
     if (!Array.isArray(assets) || !assets.length) throw new Error('找不到适用于当前系统的 Java ' + major);
     const pkg = assets[0].binary?.package;
     const link = pkg?.link;
     if (!link) throw new Error('Java 下载地址解析失败');
-    const fileName = pkg.name || `jre-${major}.zip`;
+    const fileName = pkg.name || `jre-${major}.${process.platform === 'win32' ? 'zip' : 'tar.gz'}`;
     const destDir = path.join(paths.javaDir, `jre-${major}-${arch}`);
-    const tmpZip = path.join(paths.cacheDir, fileName);
-    ensureDirAsync(paths.cacheDir);
+    const tmpPkg = path.join(paths.cacheDir, path.basename(fileName));
+    await ensureDirAsync(paths.cacheDir);
     const total = pkg.size || 0;
     if (task) {
-        task.total = total; task.bytesTotal = total; task.phase = 'download'; task.detail = fileName; task.touch();
+        task.total = total; task.bytesTotal = total; task.current = 0; task.phase = 'download'; task.detail = fileName; task.touch();
     }
-    await downloadFile(link, tmpZip, {
-        size: total, signal, retries: 3, timeoutMs: 60000,
-        onProgress: (delta, written) => {
-            if (!task) return;
-            task.bytesDone = written;
-            task.touch();
-        },
-    });
-    if (task) { task.phase = 'extract'; task.detail = '正在解压 Java…'; task.current = 0; task.total = 0; task.touch(); }
-    removeSync(destDir);
-    await ensureDirAsync(destDir);
-    const { extractZip } = require('./zip');
-    await extractZip(tmpZip, destDir, {
-        filter: (name) => !name.endsWith('/'),
-        onProgress: (done, totalEntries) => {
-            if (task) { task.current = done; task.total = totalEntries; task.touch(); }
-        },
-    });
-    await fsp.unlink(tmpZip).catch(() => {});
+    try {
+        await downloadFile(link, tmpPkg, {
+            size: total, signal, retries: 3, timeoutMs: 60000,
+            onProgress: (_delta, written) => {
+                if (!task) return;
+                task.bytesDone = written;
+                task.current = written;
+                task.touch();
+            },
+        });
+        if (task) { task.phase = 'extract'; task.detail = '正在解压 Java…'; task.current = 0; task.total = 0; task.touch(); }
+        removeSync(destDir);
+        await ensureDirAsync(destDir);
+        if (/\.tar\.gz$|\.tgz$/i.test(fileName)) {
+            await extractTarGz(tmpPkg, destDir);
+        } else {
+            const { extractZip } = require('./zip');
+            await extractZip(tmpPkg, destDir, {
+                filter: (name) => !name.endsWith('/'),
+                onProgress: (done, totalEntries) => {
+                    if (task) { task.current = done; task.total = totalEntries; task.touch(); }
+                },
+            });
+        }
+    } finally {
+        await fsp.unlink(tmpPkg).catch(() => {});
+    }
     // 找到 java 可执行文件（压缩包内通常有一层目录）
-    const candidates = [];
+    const found = [];
     for (const e of await listDir(destDir)) {
         const p = path.join(destDir, e.name);
         if (!e.isDirectory()) continue;
         const exe = findJavaInDir(p);
-        if (exe) candidates.push(exe);
+        if (exe) found.push(exe);
     }
     const direct = findJavaInDir(destDir);
-    if (direct) candidates.push(direct);
-    if (!candidates.length) throw new Error('Java 解压后未找到可执行文件');
-    const info = await inspectJava(candidates[0]);
+    if (direct) found.push(direct);
+    if (!found.length) throw new Error('Java 解压后未找到可执行文件');
+    const info = await inspectJava(found[0]);
     if (!info) throw new Error('下载的 Java 无法运行');
     cache = { at: 0, list: [] };
     log.info(`Java ${major} 下载完成: ${info.path}`);

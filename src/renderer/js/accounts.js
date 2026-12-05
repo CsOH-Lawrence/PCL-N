@@ -1,4 +1,4 @@
-/* 账号与自动登录：离线账号 / 微软正版，令牌保存在本地并自动续期 */
+/* 账号与自动登录：离线账号 / 微软正版，令牌加密保存在本地并自动续期 */
 (function () {
     const App = window.App;
     const I = window.Icons;
@@ -23,11 +23,13 @@
     }
 
     function avatarHtml(a, size = 34) {
-        const style = `width:${size}px;height:${size}px;border-radius:8px;object-fit:cover;flex:0 0 auto`;
-        if (a?.type === 'microsoft' && a.skin) {
-            return `<img src="${esc(a.skin)}" style="${style};background:#eef1f6" onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'account-avatar',style:'${style}',textContent:'${esc((a.name || '?')[0])}'}))">`;
-        }
+        const s = Number(size) || 34;
+        const style = `width:${s}px;height:${s}px;border-radius:8px;object-fit:cover;flex:0 0 auto`;
         const letter = (a?.name || '?').slice(0, 1).toUpperCase();
+        const safeSkin = a?.type === 'microsoft' ? App.safeImgUrl(a.skin) : '';
+        if (safeSkin) {
+            return `<img src="${esc(safeSkin)}" alt="" style="${style};background:var(--bg)" data-fallback-text="${esc(letter)}" data-fallback-class="account-avatar">`;
+        }
         return `<div class="account-avatar" style="${style}">${esc(letter)}</div>`;
     }
 
@@ -36,9 +38,9 @@
         if (!a) {
             return `<button class="hero-chip" data-act="accounts-manage">${I.info}<span>未登录账号</span></button>`;
         }
-        return `<button class="hero-chip" data-act="accounts-manage" title="账号管理">
+        return `<button class="hero-chip" data-act="accounts-manage" title="点击切换或管理账号">
             ${a.type === 'microsoft' ? I.check : I.info}
-            <span>${esc(a.name)}</span>
+            <span class="hero-chip-name">${esc(a.name)}</span>
             <span class="chip-badge">${typeText(a)}</span>
         </button>`;
     }
@@ -74,7 +76,6 @@
     /* ---------------------------- 账号管理弹窗 ---------------------------- */
     function openManager() {
         const auth = App.state.auth;
-        const active = auth.active;
         const m = App.modal({
             title: '账号与自动登录',
             wide: false,
@@ -96,10 +97,10 @@
                         <span class="field-hint">自动使用上次的账号并静默续期正版令牌</span>
                     </div>
                 </div>
-                <div class="account-note">
+                <div class="account-note selectable">
                     ${I.info}
-                    <span>正版登录通过微软官方页面完成，授权后的令牌只保存在本机
-                    （${esc(App.state.info?.dataDir || '')}/accounts.json），用于启动游戏；
+                    <span>正版登录通过微软官方页面完成，令牌经系统安全存储加密保存在本机
+                    （${esc(App.state.info?.dataDir || '')}/accounts.json），不会上传至第三方服务器；
                     离线账号的 UUID 按 <code>OfflinePlayer:名字</code> 生成。</span>
                 </div>`,
             footer: `<span class="grow"></span><button class="btn btn-primary" data-close>完成</button>`,
@@ -122,12 +123,12 @@
                             ${isActive ? '<span class="badge badge-blue">使用中</span>' : ''}
                             ${a.expired ? '<span class="badge badge-orange">已过期</span>' : ''}
                         </div>
-                        <div class="account-sub">${a.type === 'microsoft' ? esc(a.uuid || '') : '离线 UUID：' + esc((a.uuid || '').slice(0, 8)) + '…'} ${expireText(a) ? ' · ' + expireText(a) : ''}</div>
+                        <div class="account-sub selectable">${a.type === 'microsoft' ? esc(a.uuid || '') : '离线 UUID：' + esc((a.uuid || '').slice(0, 8)) + '…'}${expireText(a) ? ' · ' + expireText(a) : ''}</div>
                     </div>
                     <div class="account-actions">
                         ${!isActive ? `<button class="btn btn-sm" data-use="${esc(a.id)}">切换</button>` : ''}
-                        ${a.type === 'microsoft' ? `<button class="btn btn-sm" data-refresh="${esc(a.id)}" title="刷新令牌">${I.refresh}</button>` : ''}
-                        <button class="btn btn-sm btn-danger" data-del="${esc(a.id)}" title="移除账号">${I.trash}</button>
+                        ${a.type === 'microsoft' ? `<button class="btn btn-sm" data-refresh="${esc(a.id)}" title="刷新令牌" aria-label="刷新令牌">${I.refresh}</button>` : ''}
+                        <button class="btn btn-sm btn-danger" data-del="${esc(a.id)}" title="移除账号" aria-label="移除账号">${I.trash}</button>
                     </div>
                 </div>`;
             }).join('');
@@ -236,7 +237,6 @@
     }
 
     App.on('accounts-manage', () => openManager());
-    App.on('account-chip', () => openManager());
 
     /* 主进程推送的账号状态 / 自动登录结果 */
     if (api.onAuthState) {
@@ -256,7 +256,6 @@
         });
     }
 
-    // 启动即读取账号状态（侧边栏 / 主页立即显示）
     api.authState().then((s) => {
         App.state.auth = s;
         App.renderSideUser();

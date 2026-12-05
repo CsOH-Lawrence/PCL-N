@@ -7,8 +7,9 @@
 const fs = require('fs');
 const path = require('path');
 
-process.env.PCLN_DATA_DIR = process.env.PCLN_DATA_DIR || 'D:/Code/plain-craft-launcher/.atest';
-process.env.PCLN_GAME_DIR = process.env.PCLN_GAME_DIR || 'D:/Code/plain-craft-launcher/.atest-game';
+const ROOT = path.resolve(__dirname, '..');
+process.env.PCLN_DATA_DIR = process.env.PCLN_DATA_DIR || path.join(ROOT, '.atest');
+process.env.PCLN_GAME_DIR = process.env.PCLN_GAME_DIR || path.join(ROOT, '.atest-game');
 
 const { initPaths, paths } = require('../src/core/paths');
 initPaths({});
@@ -67,7 +68,8 @@ const launch = require('../src/core/launch');
 
     console.log('\n=== 清理 ===');
     console.log('移除账号后剩:', auth.remove(alex.id).accounts.length);
-    fs.rmSync(path.join(paths.versionsDir, 'TestVer'), { recursive: true, force: true });
+    fs.rmSync(process.env.PCLN_DATA_DIR, { recursive: true, force: true });
+    fs.rmSync(process.env.PCLN_GAME_DIR, { recursive: true, force: true });
     console.log('OK');
     await new Promise((r) => setTimeout(r, 300));
     process.exit(0);

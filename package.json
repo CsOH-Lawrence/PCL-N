@@ -1,7 +1,7 @@
 {
   "name": "plain-craft-launcher",
   "productName": "Plain Craft Launcher N",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Plain Craft Launcher N - a community Minecraft launcher inspired by PCL2 CE",
   "main": "src/main/main.js",
@@ -10,6 +10,7 @@
   "scripts": {
     "start": "electron .",
     "setup": "node node_modules/electron/install.js",
+    "test": "node --test scripts/test-unit.js",
     "test:meta": "node scripts/test-core.js meta",
     "test:install": "node scripts/test-core.js install",
     "test:launch": "node scripts/test-core.js launch",

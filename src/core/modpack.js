@@ -6,14 +6,14 @@
 const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
-const { paths } = require('./paths');
-const { listZip, extractZip, readZipJson, readZipFile } = require('./zip');
+const { paths, safeFileName, assertSafeId, assertWithin, versionDir } = require('./paths');
+const { listZip, extractZip, readZipJson } = require('./zip');
 const { downloadFile, downloadBatch } = require('./http');
 const curseforge = require('./curseforge');
 const { installVersion } = require('./install');
 const loaders = require('./loaders');
 const modrinth = require('./modrinth');
-const { ensureDirAsync, exists, isFile, isDir, readJsonSync, writeJson, size, remove, listDir } = require('./fsutil');
+const { ensureDirAsync, exists, isDir, writeJson, runPool } = require('./fsutil');
 const { createLogger } = require('./log');
 
 const log = createLogger('modpack');
@@ -21,7 +21,13 @@ const log = createLogger('modpack');
 const LOADER_KEYS = ['fabric-loader', 'quilt-loader', 'forge', 'neoforge'];
 
 function safeName(name, fallback = '整合包') {
-    return String(name || fallback).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '').trim() || fallback;
+    return safeFileName(name, fallback);
+}
+
+function pickPrimaryModLoader(manifest) {
+    const list = manifest?.minecraft?.modLoaders;
+    if (!Array.isArray(list) || !list.length) return null;
+    return list.find((m) => m?.primary) || list[0];
 }
 
 /** 识别整合包类型与元信息 */
@@ -31,6 +37,7 @@ async function detectPack(file) {
     const hasIndexOf = (n) => names.includes(n);
     if (hasIndexOf('modrinth.index.json')) {
         const index = await readZipJson(file, 'modrinth.index.json');
+        if (!index || typeof index !== 'object') throw new Error('无效的 .mrpack 文件（modrinth.index.json 格式错误）');
         const deps = index.dependencies || {};
         const loaderKey = LOADER_KEYS.find((k) => deps[k]);
         return {
@@ -48,7 +55,7 @@ async function detectPack(file) {
     if (hasIndexOf('manifest.json')) {
         const manifest = await readZipJson(file, 'manifest.json');
         if (manifest && manifest.minecraft) {
-            const ml = (manifest.minecraft.modLoaders || [])[0];
+            const ml = pickPrimaryModLoader(manifest);
             const loaderId = ml?.id || '';
             const loader = loaderId.startsWith('forge') ? 'forge' : loaderId.startsWith('fabric') ? 'fabric'
                 : loaderId.startsWith('neoforge') ? 'neoforge' : loaderId.startsWith('quilt') ? 'quilt' : 'vanilla';
@@ -88,20 +95,19 @@ async function detectPack(file) {
 /** 创建整合包版本（以继承方式指向加载器版本） */
 async function createPackVersion(packName, opts) {
     const { inheritsFrom, mcVersion, loader, loaderVersion, icon, source } = opts;
-    const id = safeName(packName);
-    const dir = path.join(paths.versionsDir, id);
-    if (isDir(dir) && exists(path.join(dir, id + '.json'))) {
-        // 已存在同名版本：加时间后缀
-        const alt = `${id}-${Date.now().toString(36).slice(-4)}`;
-        return createPackVersion(alt, opts);
+    const baseId = safeName(packName);
+    let id = baseId;
+    let suffix = 2;
+    while (isDir(versionDir(id)) && exists(path.join(versionDir(id), id + '.json'))) {
+        id = `${baseId}-${suffix++}`;
     }
+    const dir = versionDir(id);
     await ensureDirAsync(dir);
     const json = {
         id,
         inheritsFrom,
         name: id,
         type: 'release',
-        mainClass: undefined,
         minecraftVersion: mcVersion,
         loader,
         loaderVersion,
@@ -111,7 +117,6 @@ async function createPackVersion(packName, opts) {
             originalName: packName,
         },
     };
-    delete json.mainClass;
     await writeJson(path.join(dir, id + '.json'), json);
     if (icon) {
         try {
@@ -120,7 +125,7 @@ async function createPackVersion(packName, opts) {
     }
     const config = require('./config');
     config.setVersionSettings(id, { isolation: 'version' });
-    return { id, dir };
+    return { id, dir, versionJson: json };
 }
 
 async function ensureBaseVersion(mcVersion, loader, loaderVersion, opts = {}) {
@@ -158,19 +163,25 @@ async function installMrpack(file, opts = {}) {
     });
     const gameDir = pack.dir;
 
-    // 下载 pack 声明的文件
+    // 下载 pack 声明的文件（防止目录穿越和覆盖版本 JSON）
+    const protectedJson = path.resolve(gameDir, pack.id + '.json').toLowerCase();
     const files = (index.files || []).filter((f) => !f.env || f.env.client !== 'unsupported');
     const downloads = [];
     for (const f of files) {
-        const rel = String(f.path || '').replace(/\\/g, '/');
-        if (!rel || rel.includes('..')) continue;
-        const url = (f.downloads || []).find((u) => /^https?:/i.test(u));
-        if (!url) continue;
+        const rel = String(f.path || '').replace(/\\/g, '/').replace(/^\/+/, '');
+        if (!rel) continue;
+        let dest;
+        try { dest = assertWithin(gameDir, path.join(gameDir, rel), '整合包文件路径'); } catch { continue; }
+        if (dest.toLowerCase() === protectedJson) continue;
+        const validUrls = (f.downloads || []).filter((u) => /^https?:/i.test(u));
+        if (!validUrls.length) continue;
         downloads.push({
-            url,
-            dest: path.join(gameDir, rel),
+            url: validUrls[0],
+            urls: validUrls,
+            dest,
             size: f.fileSize || 0,
             sha1: f.hashes?.sha1 || null,
+            sha512: f.hashes?.sha512 || null,
             name: rel,
         });
     }
@@ -181,7 +192,7 @@ async function installMrpack(file, opts = {}) {
         task.detail = `共 ${downloads.length} 个文件`;
         task.touch();
     }
-    await downloadBatch(downloads, {
+    const batchRes = await downloadBatch(downloads, {
         concurrency: 6,
         signal,
         onProgress: (p) => {
@@ -195,18 +206,32 @@ async function installMrpack(file, opts = {}) {
     });
     if (signal?.aborted) throw new Error('已取消');
 
-    // 解压 overrides / client-overrides
+    // 解压 overrides / client-overrides（禁止覆盖版本 JSON）
+    const notProtectedJson = (rawName, prefix) => {
+        const sub = rawName.startsWith(prefix) ? rawName.slice(prefix.length) : rawName;
+        return sub.toLowerCase() !== (pack.id + '.json').toLowerCase();
+    };
     if (task) { task.phase = 'overrides'; task.detail = '正在解压覆盖文件…'; task.total = 0; task.current = 0; task.touch(); }
     await extractZip(file, gameDir, {
         prefix: 'overrides/',
-        filter: (n) => n.startsWith('overrides/') && !n.startsWith('server-overrides/'),
+        onlyPrefix: true,
+        filter: (n) => notProtectedJson(n, 'overrides/'),
     });
     await extractZip(file, gameDir, {
         prefix: 'client-overrides/',
-        filter: (n) => n.startsWith('client-overrides/'),
+        onlyPrefix: true,
+        filter: (n) => notProtectedJson(n, 'client-overrides/'),
     });
+    // 重新写入受信任的版本 JSON，确保未被覆盖篡改
+    await writeJson(path.join(pack.dir, pack.id + '.json'), pack.versionJson);
     await writeJson(path.join(pack.dir, 'modrinth.index.json'), index);
-    return { id: pack.id, dir: pack.dir, mcVersion, loader, loaderVersion, files: downloads.length, name: packName };
+    const warning = batchRes.failed > 0
+        ? `有 ${batchRes.failed} 个整合包文件下载失败，请检查网络后重新导入或手动补齐`
+        : null;
+    return {
+        id: pack.id, dir: pack.dir, mcVersion, loader, loaderVersion,
+        files: downloads.length - batchRes.failed, failed: batchRes.failed, warning, name: packName,
+    };
 }
 
 /** 安装 CurseForge 整合包（无需 API Key，走 CurseForge 官网公开接口下载模组文件） */
@@ -215,7 +240,7 @@ async function installCurseForgeZip(file, opts = {}) {
     const manifest = await readZipJson(file, 'manifest.json');
     if (!manifest) throw new Error('无效的 CurseForge 整合包（缺少 manifest.json）');
     const mcVersion = manifest.minecraft?.version;
-    const ml = (manifest.minecraft?.modLoaders || [])[0];
+    const ml = pickPrimaryModLoader(manifest);
     const loaderId = ml?.id || '';
     const loader = loaderId.startsWith('forge') ? 'forge' : loaderId.startsWith('fabric') ? 'fabric'
         : loaderId.startsWith('neoforge') ? 'neoforge' : loaderId.startsWith('quilt') ? 'quilt' : 'vanilla';
@@ -228,14 +253,24 @@ async function installCurseForgeZip(file, opts = {}) {
     });
 
     if (task) { task.phase = 'overrides'; task.detail = '正在解压覆盖文件…'; task.touch(); }
-    const overridesDir = manifest.overrides || 'overrides';
-    await extractZip(file, pack.dir, { prefix: overridesDir + '/' });
+    const overridesDir = String(manifest.overrides || 'overrides').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    const overridesPrefix = overridesDir ? overridesDir + '/' : 'overrides/';
+    await extractZip(file, pack.dir, {
+        prefix: overridesPrefix,
+        onlyPrefix: true,
+        filter: (n) => {
+            const sub = n.startsWith(overridesPrefix) ? n.slice(overridesPrefix.length) : n;
+            return sub.toLowerCase() !== (pack.id + '.json').toLowerCase();
+        },
+    });
+    await writeJson(path.join(pack.dir, pack.id + '.json'), pack.versionJson);
 
     const cfFiles = manifest.files || [];
     const modsDir = path.join(pack.dir, 'mods');
     await ensureDirAsync(modsDir);
     let downloaded = 0;
-    let skipped = 0;
+    let cached = 0;
+    let failed = 0;
     if (task) {
         task.phase = 'files';
         task.total = cfFiles.length;
@@ -243,34 +278,34 @@ async function installCurseForgeZip(file, opts = {}) {
         task.detail = '正在下载整合包模组…';
         task.touch();
     }
-    const { runPool } = require('./fsutil');
     await runPool(cfFiles, 4, async (f) => {
-        if (signal?.aborted) throw new Error('已取消');
+        if (signal?.aborted) return;
         try {
             const res = await curseforge.downloadModFile(f.projectID, f.fileID, modsDir, {
                 signal,
                 onProgress: (delta) => {
                     if (!task) return;
-                    task.bytesDone = (task.bytesDone || 0) + delta;
+                    task.bytesDone = Math.max(0, (task.bytesDone || 0) + delta);
                     task.touch();
                 },
             });
-            if (res.skipped) skipped++;
+            if (res.skipped) cached++;
             else downloaded++;
         } catch (e) {
-            skipped++;
+            if (signal?.aborted || /已取消/.test(e.message)) return;
+            failed++;
             log.warn(`CurseForge 文件下载失败 ${f.projectID}/${f.fileID}: ${e.message}`);
         }
         if (task) { task.current++; task.touch(); }
-    });
+    }, signal);
     if (signal?.aborted) throw new Error('已取消');
-    const warning = skipped > 0
-        ? `有 ${skipped} 个模组文件未能自动下载（可能作者关闭了第三方下载），可从 CurseForge 手动下载后放进 mods 文件夹`
+    const warning = failed > 0
+        ? `有 ${failed} 个模组文件未能自动下载（可能作者关闭了第三方下载），可从 CurseForge 手动下载后放进 mods 文件夹`
         : null;
     if (warning) log.warn(warning);
     return {
         id: pack.id, dir: pack.dir, mcVersion, loader, loaderVersion,
-        files: downloaded, skipped, warning,
+        files: downloaded + cached, cached, skipped: failed, failed, warning,
     };
 }
 
@@ -291,10 +326,11 @@ async function installGenericZip(file, opts = {}) {
         if (!baseVersion) baseVersion = versionJson?.inheritsFrom || versionJson?.id || '';
     }
     if (!baseVersion) throw new Error('无法从压缩包判断游戏版本，请先安装一个原版版本，并在安装时指定它');
+    assertSafeId(baseVersion, '基础版本 ID');
 
     // 确保基础版本存在
     if (task) { task.phase = 'loader'; task.detail = `正在准备基础版本 ${baseVersion}`; task.touch(); }
-    if (!isDir(path.join(paths.versionsDir, baseVersion))) {
+    if (!isDir(versionDir(baseVersion))) {
         await installVersion(baseVersion, { task, signal });
     }
 
@@ -310,22 +346,16 @@ async function installGenericZip(file, opts = {}) {
     if (task) { task.phase = 'overrides'; task.detail = '正在解压整合包…'; task.touch(); }
     await extractZip(file, pack.dir, {
         prefix,
+        onlyPrefix: hasDotMinecraft,
         filter: (n) => {
+            const sub = prefix && n.startsWith(prefix) ? n.slice(prefix.length) : n;
             // 忽略原版本 JSON / jar，本启动器使用自己的继承版本
-            if (/^versions\/[^/]+\/[^/]+\.(json|jar)$/i.test(n)) return false;
+            if (/^versions\/[^/]+\/[^/]+\.(json|jar)$/i.test(sub)) return false;
             return true;
         },
     });
     // 用 pack 自己的版本 JSON 覆盖（保留继承关系）
-    await writeJson(path.join(pack.dir, pack.id + '.json'), {
-        id: pack.id,
-        inheritsFrom: baseVersion,
-        name: pack.id,
-        type: 'release',
-        minecraftVersion: versionJson?.minecraftVersion || baseVersion,
-        loader: versionJson?.loader || 'vanilla',
-        modpack: { source: 'export', installedAt: new Date().toISOString(), originalName: packName },
-    });
+    await writeJson(path.join(pack.dir, pack.id + '.json'), pack.versionJson);
     return { id: pack.id, dir: pack.dir, mcVersion: baseVersion, loader: versionJson?.loader || 'vanilla', files: entries.length, name: packName };
 }
 
@@ -333,15 +363,22 @@ async function installGenericZip(file, opts = {}) {
 async function installFromModrinth(project, version, opts = {}) {
     const file = modrinth.primaryFile(version);
     if (!file) throw new Error('整合包没有可下载文件');
-    const dest = path.join(paths.cacheDir, 'modpacks', file.filename);
+    const safeFile = safeFileName(path.basename(file.filename || 'modpack.mrpack'), 'modpack.mrpack');
+    const dest = path.join(paths.cacheDir, 'modpacks', safeFile);
     await ensureDirAsync(path.dirname(dest));
     if (opts.task) { opts.task.phase = 'modpack'; opts.task.detail = '正在下载整合包…'; opts.task.touch(); }
     await downloadFile(file.url, dest, {
-        size: file.size, signal: opts.signal, retries: 3,
-        onProgress: (delta, written) => {
+        size: file.size,
+        sha1: file.hashes?.sha1 || null,
+        sha512: file.hashes?.sha512 || null,
+        signal: opts.signal,
+        retries: 3,
+        onProgress: (_delta, written) => {
             if (!opts.task) return;
             opts.task.bytesDone = written;
             opts.task.bytesTotal = file.size;
+            opts.task.current = written;
+            opts.task.total = file.size;
             opts.task.touch();
         },
     });

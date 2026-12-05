@@ -33,12 +33,13 @@ function size(p) {
     try { return fs.statSync(p).size; } catch { return -1; }
 }
 
-async function readJson(file, fallback = null) {
+async function readJson(file, fallback) {
+    const hasFallback = arguments.length >= 2;
     try {
         const text = await fsp.readFile(file, 'utf8');
         return JSON.parse(text.replace(/^\uFEFF/, ''));
     } catch (e) {
-        if (fallback !== null) return fallback;
+        if (hasFallback) return fallback;
         throw e;
     }
 }
@@ -54,17 +55,37 @@ function readJsonSync(file, fallback = null) {
 
 async function writeJson(file, value, pretty = true) {
     await ensureDirAsync(path.dirname(file));
-    const tmp = file + '.tmp-' + process.pid;
-    await fsp.writeFile(tmp, JSON.stringify(value, null, pretty ? 2 : 0), 'utf8');
-    await fsp.rename(tmp, file);
+    const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+    try {
+        await fsp.writeFile(tmp, JSON.stringify(value, null, pretty ? 2 : 0), 'utf8');
+        try {
+            await fsp.rename(tmp, file);
+        } catch {
+            await fsp.copyFile(tmp, file);
+            await fsp.unlink(tmp).catch(() => {});
+        }
+    } catch (e) {
+        await fsp.unlink(tmp).catch(() => {});
+        throw e;
+    }
     return value;
 }
 
 function writeJsonSync(file, value, pretty = true) {
     ensureDir(path.dirname(file));
-    const tmp = file + '.tmp-' + process.pid;
-    fs.writeFileSync(tmp, JSON.stringify(value, null, pretty ? 2 : 0), 'utf8');
-    try { fs.renameSync(tmp, file); } catch { fs.copyFileSync(tmp, file); try { fs.unlinkSync(tmp); } catch { /* ignore */ } }
+    const tmp = `${file}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+    try {
+        fs.writeFileSync(tmp, JSON.stringify(value, null, pretty ? 2 : 0), 'utf8');
+        try {
+            fs.renameSync(tmp, file);
+        } catch {
+            fs.copyFileSync(tmp, file);
+            try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+        }
+    } catch (e) {
+        try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+        throw e;
+    }
     return value;
 }
 
@@ -107,9 +128,9 @@ async function copyDir(src, dest, opts = {}) {
         else if (entry.isFile()) {
             await ensureDirAsync(path.dirname(d));
             await fsp.copyFile(s, d);
+            if (opts.onFile) opts.onFile(d);
         }
     }
-    if (opts.onFile) opts.onFile(dest);
 }
 
 async function listDir(dir) {
@@ -122,18 +143,23 @@ async function totalSize(dir) {
     for (const e of entries) {
         const p = path.join(dir, e.name);
         if (e.isDirectory()) sum += await totalSize(p);
-        else if (e.isFile()) sum += size(p);
+        else if (e.isFile()) {
+            try { sum += (await fsp.stat(p)).size; } catch { /* ignore */ }
+        }
     }
     return sum;
 }
 
-/** 简单并发池 */
-async function runPool(items, limit, worker) {
+/** 简单并发池（支持 AbortSignal 提前停止） */
+async function runPool(items, limit, worker, signal) {
     const arr = Array.from(items);
+    if (!arr.length) return [];
+    const safeLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 4;
     let index = 0;
     const errors = [];
-    const runners = new Array(Math.max(1, Math.min(limit, arr.length))).fill(0).map(async () => {
+    const runners = new Array(Math.max(1, Math.min(safeLimit, arr.length))).fill(0).map(async () => {
         while (index < arr.length) {
+            if (signal?.aborted) break;
             const i = index++;
             try { await worker(arr[i], i); } catch (e) { errors.push(e); }
         }
@@ -143,7 +169,7 @@ async function runPool(items, limit, worker) {
 }
 
 function parseSize(n) {
-    if (!Number.isFinite(n)) return '0 B';
+    if (!Number.isFinite(n) || n <= 0) return '0 B';
     const units = ['B', 'KB', 'MB', 'GB'];
     let i = 0;
     while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }

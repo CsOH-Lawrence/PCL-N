@@ -5,34 +5,33 @@
 const path = require('path');
 const fs = require('fs');
 const fsp = fs.promises;
-const { paths, versionDir } = require('./paths');
-const { readJsonSync, isFile, isDir, size, listDir, remove, ensureDirAsync, timestamp } = require('./fsutil');
+const { paths, versionDir, assertSafeId, assertWithin, safeFileName } = require('./paths');
+const { readJsonSync, writeJson, isFile, isDir, size, listDir, remove, runPool } = require('./fsutil');
 const { resolveVersionJson, describeVersion } = require('./mojang');
-const { readZipJson } = require('./zip');
+const { readZipJson, readZipFile } = require('./zip');
 const config = require('./config');
 const { createLogger } = require('./log');
 
 const log = createLogger('versions');
 
-const ICON_CACHE = new Map();
+function guessIsolation(id) {
+    const s = config.getVersionSettings(id);
+    if (s.isolation) return s.isolation;
+    const vd = versionDir(id);
+    return isDir(path.join(vd, 'mods')) || isDir(path.join(vd, 'config')) || isDir(path.join(vd, 'saves')) ? 'version' : 'global';
+}
 
-/** 解析版本的游戏目录（版本隔离） */
+/** 解析版本的游戏目录（与 guessIsolation 完全一致） */
 function resolveGameDir(versionId) {
     const s = config.getVersionSettings(versionId);
-    if (s.isolation === 'version') return path.join(paths.versionsDir, versionId);
-    if (s.isolation === 'custom' && s.isolationDir) return s.isolationDir;
+    const iso = guessIsolation(versionId);
+    if (iso === 'version') return versionDir(versionId);
+    if (iso === 'custom' && s.isolationDir) return path.resolve(s.isolationDir);
     return paths.gameDir;
 }
 
 function subDir(versionId, name) {
     return path.join(resolveGameDir(versionId), name);
-}
-
-function guessIsolation(id) {
-    const s = config.getVersionSettings(id);
-    if (s.isolation) return s.isolation;
-    const vd = path.join(paths.versionsDir, id);
-    return isDir(path.join(vd, 'mods')) || isDir(path.join(vd, 'config')) || isDir(path.join(vd, 'saves')) ? 'version' : 'global';
 }
 
 /** 扫描所有已安装版本 */
@@ -47,26 +46,22 @@ async function scanVersions() {
         const raw = readJsonSync(jsonFile);
         if (!raw) continue;
         let merged = raw;
+        let chainIds = [e.name];
         let chainError = null;
         try {
             const r = await resolveVersionJson(e.name);
             merged = r.json;
+            chainIds = r.chainIds || [e.name];
         } catch (err) {
             chainError = err.message;
         }
         const desc = describeVersion(merged);
-        let stat = null;
-        try { stat = fs.statSync(jsonFile); } catch { /* ignore */ }
         const installedMarker = readJsonSync(path.join(dir, e.name, '.pcln-installed.json'));
         const iconFile = path.join(dir, e.name, 'icon.png');
         const isolation = guessIsolation(e.name);
-        // 从继承链中找出真正的原版版本号（如 fabric-loader-x-1.21.1 → 1.21.1）
-        let chainIds = [];
-        try { chainIds = (await resolveVersionJson(e.name)).chainIds; } catch { /* ignore */ }
+        const gameDir = resolveGameDir(e.name);
         const mcFromChain = chainIds.find((c) => /^\d+\.\d+(\.\d+)?$/.test(c));
-        const modsDir = isolation === 'version'
-            ? path.join(dir, e.name, 'mods')
-            : path.join(paths.gameDir, 'mods');
+        const modsDir = path.join(gameDir, 'mods');
         out.push({
             id: e.name,
             name: raw.name || e.name,
@@ -79,9 +74,9 @@ async function scanVersions() {
             lastPlayed: config.getVersionSettings(e.name).lastPlayed || installedMarker?.installedAt || null,
             hasIcon: isFile(iconFile),
             isolation,
-            gameDir: resolveGameDir(e.name),
+            gameDir,
             error: chainError,
-            modCount: isolation === 'version' ? countFiles(modsDir, '.jar') : 0,
+            modCount: isolation === 'global' ? 0 : countFiles(modsDir, '.jar'),
         });
     }
     out.sort((a, b) => {
@@ -130,35 +125,98 @@ async function deleteVersion(id, opts = {}) {
     return { deleted: true };
 }
 
-/** 重命名版本（目录 + json id） */
+/** 重命名版本（目录 + json id + 更新子版本 inheritsFrom） */
 async function renameVersion(id, newName) {
-    const safe = String(newName).replace(/[<>:"/\\|?*]/g, '_').trim();
+    assertSafeId(id, '原版本 ID');
+    const safe = safeFileName(newName, '');
     if (!safe) throw new Error('名称不能为空');
+    assertSafeId(safe, '新版本名称');
     if (safe === id) return { id };
     const src = versionDir(id);
     const dest = versionDir(safe);
-    if (isDir(dest)) throw new Error('已存在同名版本');
-    await fsp.rename(src, dest);
+    if (!isDir(src)) throw new Error('原版本不存在');
+    const caseOnly = id.toLowerCase() === safe.toLowerCase();
+    if (!caseOnly && isDir(dest)) throw new Error('已存在同名版本');
+    if (caseOnly) {
+        const tmp = path.join(paths.versionsDir, `${id}.renaming-${Date.now()}`);
+        await fsp.rename(src, tmp);
+        await fsp.rename(tmp, dest);
+    } else {
+        await fsp.rename(src, dest);
+    }
     const oldJson = path.join(dest, id + '.json');
     const raw = readJsonSync(oldJson);
     if (raw) {
         raw.id = safe;
-        await fsp.writeFile(path.join(dest, safe + '.json'), JSON.stringify(raw, null, 2), 'utf8');
-        await fsp.unlink(oldJson).catch(() => {});
+        await writeJson(path.join(dest, safe + '.json'), raw);
+        if (!caseOnly) await fsp.unlink(oldJson).catch(() => {});
         const oldJar = path.join(dest, id + '.jar');
-        if (isFile(oldJar)) await fsp.rename(oldJar, path.join(dest, safe + '.jar')).catch(() => {});
+        if (isFile(oldJar) && !caseOnly) await fsp.rename(oldJar, path.join(dest, safe + '.jar')).catch(() => {});
+    }
+    // 同步更新继承了旧版本的子版本 JSON
+    for (const e of await listDir(paths.versionsDir)) {
+        if (!e.isDirectory() || e.name === safe) continue;
+        const jf = path.join(paths.versionsDir, e.name, e.name + '.json');
+        const child = readJsonSync(jf);
+        if (child && child.inheritsFrom === id) {
+            child.inheritsFrom = safe;
+            await writeJson(jf, child).catch(() => {});
+        }
     }
     const vs = config.getVersionSettings(id);
     if (Object.keys(vs).length) { config.setVersionSettings(safe, vs); config.removeVersionSettings(id); }
+    if (config.get().lastVersion === id) config.set({ lastVersion: safe });
     return { id: safe };
 }
 
 /* ------------------------------ 模组管理 ------------------------------ */
 
 const modMetaCache = new Map();
+const MAX_MOD_CACHE = 500;
 
-async function readModMeta(jarPath) {
-    const st = fs.statSync(jarPath);
+function parseTomlField(text, key) {
+    const tri = text.match(new RegExp(`^\\s*${key}\\s*=\\s*(?:'''([\\s\\S]*?)'''|"""([\\s\\S]*?)""")`, 'm'));
+    if (tri) return (tri[1] ?? tri[2] ?? '').trim();
+    const single = text.match(new RegExp(`^\\s*${key}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'm'));
+    return single ? (single[1] ?? single[2] ?? '').trim() : '';
+}
+
+function assertAllowedModFile(filePath) {
+    if (typeof filePath !== 'string' || !filePath) throw new Error('无效的模组文件路径');
+    const resolved = path.resolve(filePath);
+    const lower = resolved.toLowerCase();
+    if (!lower.endsWith('.jar') && !lower.endsWith('.jar.disabled')) {
+        throw new Error('仅允许操作 .jar 或 .jar.disabled 模组文件');
+    }
+    const allowedBases = [
+        path.join(paths.gameDir, 'mods'),
+        paths.versionsDir,
+    ];
+    const allVersions = config.get().versions || {};
+    for (const vs of Object.values(allVersions)) {
+        if (vs?.isolation === 'custom' && vs.isolationDir) {
+            allowedBases.push(path.join(path.resolve(vs.isolationDir), 'mods'));
+        }
+    }
+    const ok = allowedBases.some((base) => {
+        try {
+            assertWithin(base, resolved, '模组路径');
+            // 若落在 versionsDir 内，须确保位于某个版本的 mods/ 子目录中
+            if (base === paths.versionsDir) {
+                const relParts = path.relative(base, resolved).split(path.sep);
+                return relParts.length === 3 && relParts[1].toLowerCase() === 'mods';
+            }
+            return true;
+        } catch {
+            return false;
+        }
+    });
+    if (!ok) throw new Error('拒绝访问：模组路径不在允许的游戏目录内');
+    return resolved;
+}
+
+async function readModMeta(jarPath, statHint = null) {
+    const st = statHint || await fsp.stat(jarPath);
     const key = jarPath + ':' + st.size + ':' + st.mtimeMs;
     if (modMetaCache.has(key)) return modMetaCache.get(key);
     let meta = { name: path.basename(jarPath), version: '', description: '', loader: '' };
@@ -174,11 +232,17 @@ async function readModMeta(jarPath) {
                 authors: Array.isArray(fabric.authors) ? fabric.authors.map((a) => (typeof a === 'string' ? a : a.name)).join(', ') : '',
             };
         } else {
-            const tomlBuf = await require('./zip').readZipFile(jarPath, 'META-INF/mods.toml') || await require('./zip').readZipFile(jarPath, 'META-INF/neoforge.mods.toml');
+            const neoToml = await readZipFile(jarPath, 'META-INF/neoforge.mods.toml');
+            const forgeToml = neoToml ? null : await readZipFile(jarPath, 'META-INF/mods.toml');
+            const tomlBuf = neoToml || forgeToml;
             if (tomlBuf) {
                 const text = tomlBuf.toString('utf8');
-                const g = (k) => (text.match(new RegExp(`^\\s*${k}\\s*=\\s*"([^"]*)"`, 'm')) || [])[1] || '';
-                meta = { name: g('displayName') || meta.name, version: g('version') || '', description: g('description') || '', loader: 'forge' };
+                meta = {
+                    name: parseTomlField(text, 'displayName') || meta.name,
+                    version: parseTomlField(text, 'version') || '',
+                    description: trimText(parseTomlField(text, 'description')) || '',
+                    loader: neoToml ? 'neoforge' : 'forge',
+                };
             } else {
                 const quilt = await readZipJson(jarPath, 'quilt.mod.json');
                 if (quilt) {
@@ -199,6 +263,7 @@ async function readModMeta(jarPath) {
         }
     } catch { /* 非标准 jar */ }
     if (meta.version && meta.version.includes('${')) meta.version = '';
+    if (modMetaCache.size >= MAX_MOD_CACHE) modMetaCache.delete(modMetaCache.keys().next().value);
     modMetaCache.set(key, meta);
     return meta;
 }
@@ -210,37 +275,30 @@ function trimText(t) {
 }
 
 async function listMods(versionId) {
-    const dirs = new Set([subDir(versionId, 'mods'), path.join(paths.versionsDir, versionId, 'mods')]);
-    const seen = new Set();
+    const dir = subDir(versionId, 'mods');
+    const entries = await listDir(dir);
     const files = [];
-    for (const dir of dirs) {
-        const entries = await listDir(dir);
-        for (const e of entries) {
-            if (!e.isFile()) continue;
-            const lower = e.name.toLowerCase();
-            const isJar = lower.endsWith('.jar') || lower.endsWith('.jar.disabled');
-            if (!isJar) continue;
-            const full = path.join(dir, e.name);
-            if (seen.has(full)) continue;
-            seen.add(full);
-            files.push({ dir, name: e.name, full, disabled: lower.endsWith('.disabled') });
-        }
+    for (const e of entries) {
+        if (!e.isFile()) continue;
+        const lower = e.name.toLowerCase();
+        if (!lower.endsWith('.jar') && !lower.endsWith('.jar.disabled')) continue;
+        files.push({ dir, name: e.name, full: path.join(dir, e.name), disabled: lower.endsWith('.disabled') });
     }
-    const { runPool } = require('./fsutil');
     const out = [];
     await runPool(files, 8, async (f) => {
-        const meta = await readModMeta(f.full).catch(() => ({ name: f.name }));
+        const st = await fsp.stat(f.full).catch(() => ({ size: 0, mtimeMs: 0 }));
+        const meta = await readModMeta(f.full, st).catch(() => ({ name: f.name }));
         out.push({
             file: f.name,
             path: f.full,
             dir: f.dir,
             enabled: !f.disabled,
-            size: size(f.full),
+            size: st.size || 0,
             name: meta.name || f.name,
             version: meta.version || '',
             description: meta.description || '',
             loader: meta.loader || '',
-            mtime: (() => { try { return fs.statSync(f.full).mtimeMs; } catch { return 0; } })(),
+            mtime: st.mtimeMs || 0,
         });
     });
     out.sort((a, b) => a.name.localeCompare(b.name, 'zh-CN'));
@@ -248,21 +306,27 @@ async function listMods(versionId) {
 }
 
 async function toggleMod(filePath) {
-    if (!isFile(filePath)) throw new Error('文件不存在');
-    if (/\.disabled$/i.test(filePath)) {
-        const dest = filePath.replace(/\.disabled$/i, '');
-        if (isFile(dest)) throw new Error('同名文件已存在');
-        await fsp.rename(filePath, dest);
+    const safePath = assertAllowedModFile(filePath);
+    if (!isFile(safePath)) throw new Error('文件不存在');
+    if (/\.disabled$/i.test(safePath)) {
+        const dest = safePath.replace(/\.disabled$/i, '');
+        if (isFile(dest)) throw new Error('同名已启用文件已存在');
+        await fsp.rename(safePath, dest);
         return { path: dest, enabled: true };
     }
-    const dest = filePath + '.disabled';
-    await fsp.rename(filePath, dest);
+    const dest = safePath + '.disabled';
+    if (isFile(dest)) throw new Error('同名已禁用文件已存在');
+    await fsp.rename(safePath, dest);
     return { path: dest, enabled: false };
 }
 
 async function deleteMod(filePath) {
-    await remove(filePath);
-    modMetaCache.delete(filePath);
+    const safePath = assertAllowedModFile(filePath);
+    if (!isFile(safePath)) throw new Error('文件不存在');
+    await fsp.unlink(safePath);
+    for (const k of modMetaCache.keys()) {
+        if (k.startsWith(safePath + ':')) modMetaCache.delete(k);
+    }
     return true;
 }
 
@@ -313,9 +377,8 @@ async function listSaves(versionId) {
     for (const e of entries) {
         if (!e.isDirectory()) continue;
         const full = path.join(dir, e.name);
-        const level = readJsonSync(path.join(full, 'level.dat'), null);
         let mtime = 0;
-        try { mtime = fs.statSync(full).mtimeMs; } catch { /* ignore */ }
+        try { mtime = (await fsp.stat(full)).mtimeMs; } catch { /* ignore */ }
         out.push({ name: e.name, path: full, mtime, hasDatapacks: isDir(path.join(full, 'datapacks')) });
     }
     out.sort((a, b) => b.mtime - a.mtime);
@@ -323,7 +386,14 @@ async function listSaves(versionId) {
 }
 
 async function listDatapacks(versionId, world) {
-    const base = world ? path.join(subDir(versionId, 'saves'), world, 'datapacks') : subDir(versionId, 'datapacks');
+    let base;
+    if (world) {
+        assertSafeId(world, '存档名称');
+        const savesDir = subDir(versionId, 'saves');
+        base = assertWithin(savesDir, path.join(savesDir, world, 'datapacks'), '数据包目录');
+    } else {
+        base = subDir(versionId, 'datapacks');
+    }
     const entries = await listDir(base);
     return entries.map((e) => ({
         file: e.name,
@@ -334,7 +404,7 @@ async function listDatapacks(versionId, world) {
 }
 
 module.exports = {
-    scanVersions, getVersionDetail, deleteVersion, renameVersion, resolveGameDir,
+    scanVersions, getVersionDetail, deleteVersion, renameVersion, resolveGameDir, guessIsolation,
     listMods, toggleMod, deleteMod, listResourcePacks, listShaderPacks, listSaves, listDatapacks,
-    subDir, readModMeta,
+    subDir, readModMeta, assertAllowedModFile,
 };

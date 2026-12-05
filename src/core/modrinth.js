@@ -4,6 +4,7 @@
  */
 const path = require('path');
 const { fetchJson, downloadFile } = require('./http');
+const { safeFileName } = require('./paths');
 const { createLogger } = require('./log');
 const { ensureDirAsync, isFile, size } = require('./fsutil');
 
@@ -28,15 +29,16 @@ const TYPE_TEXT = {
 let tagCache = { at: 0, gameVersions: [], loaders: [], categories: [] };
 
 async function getTags() {
-    if (Date.now() - tagCache.at < 10 * 60 * 1000) return tagCache;
+    if (tagCache.at && Date.now() - tagCache.at < 10 * 60 * 1000 && tagCache.gameVersions.length) return tagCache;
     const [gameVersions, loaders, categories] = await Promise.all([
         fetchJson(`${API}/tag/game_version`, { headers: HEADERS, retries: 2 }).catch(() => []),
         fetchJson(`${API}/tag/loader`, { headers: HEADERS, retries: 2 }).catch(() => []),
         fetchJson(`${API}/tag/category`, { headers: HEADERS, retries: 2 }).catch(() => []),
     ]);
+    const valid = Array.isArray(gameVersions) && gameVersions.length > 0;
     tagCache = {
-        at: Date.now(),
-        gameVersions: (gameVersions || []).filter((v) => v.version_type !== 'old_beta' || true),
+        at: valid ? Date.now() : 0,
+        gameVersions: (gameVersions || []).filter((v) => v.version_type !== 'old_beta' && v.version_type !== 'old_alpha'),
         loaders: loaders || [],
         categories: categories || [],
     };
@@ -101,6 +103,10 @@ async function getProject(idOrSlug) {
     return {
         ...normalizeHit(p),
         id: p.id,
+        gameVersions: p.game_versions || [],
+        versions: p.game_versions || [],
+        updated: p.updated || p.date_modified || '',
+        license: typeof p.license === 'string' ? p.license : (p.license?.id || p.license?.name || ''),
         body: p.body || '',
         gallery: (p.gallery || []).map((g) => g.url),
         sourceUrl: p.source_url,
@@ -128,6 +134,7 @@ async function listVersions(idOrSlug, opts = {}) {
 function normalizeVersion(v) {
     return {
         id: v.id,
+        projectId: v.project_id || '',
         name: v.name,
         versionNumber: v.version_number,
         gameVersions: v.game_versions || [],
@@ -159,12 +166,12 @@ function folderForType(type) {
 }
 
 function safeName(name) {
-    return String(name || 'file').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+    return safeFileName(path.basename(String(name || 'file')), 'file');
 }
 
 /**
  * 下载项目文件到指定目录。
- * @param {object} opts { project, version, targetDir, task, signal, recursive }
+ * @param {object} opts { project, version, targetDir, gameDir, gameVersion, loader, task, signal, recursive, depth, seen }
  */
 async function installProject(opts) {
     const { project, version, targetDir, signal } = opts;
@@ -175,14 +182,27 @@ async function installProject(opts) {
     const existed = isFile(dest) && size(dest) === file.size;
     await downloadFile(file.url, dest, {
         size: file.size,
+        sha1: file.hashes?.sha1 || null,
+        sha512: file.hashes?.sha512 || null,
         signal,
         retries: 3,
         onProgress: opts.onProgress,
     });
+    const depth = opts.depth || 0;
+    const seen = opts.seen || new Set();
+    if (project?.id) seen.add(project.id);
+    if (project?.slug) seen.add(project.slug);
     let deps = [];
-    if (opts.recursive !== false && version.dependencies?.length) {
+    if (opts.recursive !== false && depth < 2 && version.dependencies?.length) {
         deps = await installDependencies(version.dependencies, {
-            targetDir, signal, seen: new Set([project.id, project.slug]), version, depth: 1,
+            targetDir,
+            gameDir: opts.gameDir || path.dirname(targetDir),
+            gameVersion: opts.gameVersion || version.gameVersions?.[0] || '',
+            loader: opts.loader || version.loaders?.[0] || '',
+            signal,
+            seen,
+            version,
+            depth: depth + 1,
         });
     }
     return {
@@ -200,42 +220,65 @@ async function installDependencies(dependencies, ctx) {
     const installed = [];
     for (const dep of dependencies) {
         if (dep.type !== 'required') continue;
+        if (ctx.signal?.aborted) throw new Error('已取消');
         try {
             let version = null;
-            if (dep.versionId) version = await getVersion(dep.versionId);
-            else if (dep.projectId) {
-                const versions = await listVersions(dep.projectId, {});
-                version = versions[0];
+            if (dep.versionId) {
+                version = await getVersion(dep.versionId);
+            } else if (dep.projectId) {
+                const versions = await listVersions(dep.projectId, {
+                    gameVersion: ctx.gameVersion || undefined,
+                    loader: ctx.loader || undefined,
+                });
+                version = pickVersion(versions, { gameVersion: ctx.gameVersion, loader: ctx.loader });
             }
             if (!version) continue;
-            const project = dep.projectId ? await getProject(dep.projectId) : null;
+            const pid = dep.projectId || version.projectId;
+            if (!pid) continue;
+            if (ctx.seen?.has(pid)) continue;
+            const project = await getProject(pid);
             if (!project) continue;
             if (ctx.seen?.has(project.id) || ctx.seen?.has(project.slug)) continue;
             ctx.seen?.add(project.id);
+            if (project.slug) ctx.seen?.add(project.slug);
             const depFolder = folderForType(project.type);
-            const target = path.join(path.dirname(ctx.targetDir), depFolder);
+            const target = path.join(ctx.gameDir || path.dirname(ctx.targetDir), depFolder);
             const res = await installProject({
-                project, version, targetDir: target, signal: ctx.signal, recursive: false,
+                project,
+                version,
+                targetDir: target,
+                gameDir: ctx.gameDir,
+                gameVersion: ctx.gameVersion,
+                loader: ctx.loader,
+                signal: ctx.signal,
+                recursive: (ctx.depth || 1) < 2,
+                depth: ctx.depth || 1,
+                seen: ctx.seen,
             });
             installed.push({ name: project.title, file: res.file, type: project.type });
+            if (res.dependencies?.length) installed.push(...res.dependencies);
             log.info(`安装依赖 ${project.title} -> ${res.filename}`);
         } catch (e) {
+            if (/已取消/.test(e.message) || ctx.signal?.aborted) throw new Error('已取消');
             log.warn('依赖安装失败: ' + (dep.projectId || dep.versionId), e);
         }
     }
     return installed;
 }
 
-/** 选择最合适的版本：优先正式版，其次与游戏版本 / 加载器精确匹配 */
-function pickVersion(versions, { gameVersion, loader } = {}) {
+/** 选择最合适的版本：优先正式版，且与游戏版本 / 加载器兼容 */
+function pickVersion(versions, { gameVersion, loader, allowFallback = false } = {}) {
     if (!versions.length) return null;
     let list = versions;
     if (gameVersion) list = list.filter((v) => v.gameVersions.includes(gameVersion));
     if (loader) {
         const filtered = list.filter((v) => v.loaders.some((l) => l.toLowerCase() === loader.toLowerCase()));
-        if (filtered.length) list = filtered;
+        if (filtered.length || !allowFallback) list = filtered;
     }
-    if (!list.length) list = versions;
+    if (!list.length) {
+        if (!allowFallback) return null;
+        list = versions;
+    }
     return list.find((v) => v.type === 'release') || list[0];
 }
 

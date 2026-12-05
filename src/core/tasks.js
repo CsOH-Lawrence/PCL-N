@@ -19,6 +19,8 @@ const PHASE_TEXT = {
     modpack: '安装整合包',
     files: '下载整合包文件',
     overrides: '解压覆盖文件',
+    download: '下载中',
+    extract: '解压中',
     verify: '校验文件',
     finished: '完成',
     launching: '启动中',
@@ -64,6 +66,7 @@ class Task {
         }
     }
     touch(force = false) {
+        if (this.bytesDone !== this._lastBytes) this._sampleSpeed();
         tasks.scheduleEmit(force);
     }
     toJSON() {
@@ -71,7 +74,7 @@ class Task {
             id: this.id, kind: this.kind, title: this.title, detail: this.detail, phase: this.phase,
             phaseText: PHASE_TEXT[this.phase] || this.phase,
             current: this.current, total: this.total,
-            percent: this.total > 0 ? Math.min(100, (this.current / this.total) * 100) : (this.status === 'running' ? 0 : 100),
+            percent: this.total > 0 ? Math.min(100, (this.current / this.total) * 100) : (this.status === 'done' ? 100 : 0),
             bytesDone: this.bytesDone, bytesTotal: this.bytesTotal, speed: this.speed,
             status: this.status, error: this.error, startedAt: this.startedAt, finishedAt: this.finishedAt,
             cancellable: this.cancellable && this.status === 'running', meta: this.meta,
@@ -129,13 +132,16 @@ class TaskManager {
     }
     cancel(id) {
         const t = this.tasks.get(id);
-        if (!t || t.status !== 'running') return false;
+        if (!t || t.status !== 'running' || !t.cancellable) return false;
         t.controller.abort(new Error('用户取消'));
         t.status = 'cancelled';
         t.error = '已取消';
         t.finishedAt = Date.now();
+        t.speed = 0;
         t.touch(true);
         log.info('任务取消 ' + id);
+        const self = this;
+        setTimeout(() => { if (self.tasks.has(t.id) && t.status !== 'running') { self.tasks.delete(t.id); self.emit(); } }, 5 * 60 * 1000).unref?.();
         return true;
     }
     clearFinished() {

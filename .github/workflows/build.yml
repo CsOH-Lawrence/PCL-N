@@ -6,9 +6,24 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
 jobs:
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Run offline unit tests
+        run: node --test scripts/test-unit.js
+
   windows:
-    name: Windows x64 (portable)
+    name: Windows x64 (portable + setup)
+    needs: test
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -20,20 +35,21 @@ jobs:
           node-version: 20
           cache: pnpm
       - run: pnpm install --frozen-lockfile
-      - name: Build portable exe
+      - name: Build portable & setup exe
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: pnpm dist:win
+        run: |
+          pnpm dist:win
+          pnpm dist:win-installer
       - uses: actions/upload-artifact@v4
         with:
           name: PCL-N-windows-x64
-          path: |
-            dist/*.exe
-            dist/latest.yml
+          path: dist/*.exe
           if-no-files-found: error
 
   macos:
     name: macOS (dmg + zip, universal)
+    needs: test
     runs-on: macos-14
     steps:
       - uses: actions/checkout@v4
@@ -59,6 +75,7 @@ jobs:
 
   linux:
     name: Linux (AppImage)
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -79,3 +96,20 @@ jobs:
           name: PCL-N-linux-x64
           path: dist/*.AppImage
           if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${GITHUB_REF_NAME}" release-artifacts/* --generate-notes --title "PCL-N ${GITHUB_REF_NAME}"

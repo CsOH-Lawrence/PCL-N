@@ -15,6 +15,9 @@ const state = {
     maxBuffer: 4000,
     stream: null,
     currentFile: null,
+    currentDate: null,
+    currentDir: null,
+    lastFailAt: 0,
     listeners: 0,
 };
 
@@ -25,16 +28,36 @@ function today() {
 }
 
 function openStream() {
-    if (state.stream) return state.stream;
-    try {
-        fs.mkdirSync(paths.logsDir, { recursive: true });
-        state.currentFile = path.join(paths.logsDir, `launcher-${today()}.log`);
-        state.stream = fs.createWriteStream(state.currentFile, { flags: 'a' });
-        state.stream.on('error', () => { state.stream = null; });
-    } catch {
+    const dir = paths.logsDir;
+    const date = today();
+    if (state.stream && state.currentDate === date && state.currentDir === dir) {
+        return state.stream;
+    }
+    if (state.stream) {
+        try { state.stream.end(); } catch { /* ignore */ }
         state.stream = null;
     }
+    if (state.lastFailAt && Date.now() - state.lastFailAt < 10000) return null;
+    try {
+        fs.mkdirSync(dir, { recursive: true });
+        state.currentDate = date;
+        state.currentDir = dir;
+        state.currentFile = path.join(dir, `launcher-${date}.log`);
+        state.stream = fs.createWriteStream(state.currentFile, { flags: 'a' });
+        state.stream.on('error', () => { state.stream = null; state.lastFailAt = Date.now(); });
+        state.lastFailAt = 0;
+    } catch {
+        state.stream = null;
+        state.lastFailAt = Date.now();
+    }
     return state.stream;
+}
+
+function closeLog() {
+    if (state.stream) {
+        try { state.stream.end(); } catch { /* ignore */ }
+        state.stream = null;
+    }
 }
 
 function log(level, scope, message, extra) {
@@ -83,4 +106,4 @@ function getLogFile() {
 bus.on('newListener', (ev) => { if (ev === 'log') state.listeners++; });
 bus.on('removeListener', (ev) => { if (ev === 'log') state.listeners = Math.max(0, state.listeners - 1); });
 
-module.exports = { createLogger, getLogs, getLogFile, bus, log, LEVELS };
+module.exports = { createLogger, getLogs, getLogFile, closeLog, bus, log, LEVELS };

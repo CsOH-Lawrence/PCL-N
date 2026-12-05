@@ -4,7 +4,8 @@
  */
 const fs = require('fs');
 const path = require('path');
-const { isFile, listDir, readJsonSync } = require('./fsutil');
+const zlib = require('zlib');
+const { isFile, listDir } = require('./fsutil');
 
 const RULES = [
     {
@@ -37,7 +38,7 @@ const RULES = [
     },
     {
         id: 'java-too-new',
-        re: /has been compiled by a more recent version|Unsupported Java|Java 8 is not supported|requires Java (\d+)|Detected Java version .* but .* requires/i,
+        re: /Unsupported Java|Java 8 is not supported|requires Java (\d+)|Detected Java version [^\n]{0,80} requires/i,
         title: 'Java 版本过新或过旧',
         solution: '在版本设置里手动指定合适的 Java 版本。老版本（1.12.2 及更早）请使用 Java 8，1.17~1.20.4 使用 Java 17，1.20.5 之后使用 Java 21。',
         level: 'error',
@@ -86,8 +87,8 @@ const RULES = [
     },
     {
         id: 'vm-no-gpu',
-        re: /vmware|virtualbox|hyper-v|qemu|kvm|parallels|virtual machine|Microsoft Basic Display|软件渲染/i,
-        title: '检测到虚拟机环境',
+        re: /\b(vmware|virtualbox|hyper-v|qemu|kvm|parallels|llvmpipe)\b|Microsoft Basic Display|软件渲染/i,
+        title: '检测到虚拟机或软件渲染环境',
         solution: '虚拟机默认没有 3D 加速，Minecraft 需要 OpenGL 3.2 才能创建窗口。请在虚拟机设置中开启 3D 加速 / GPU 直通，或改用 Mesa3D 软件渲染；否则游戏只能运行在纯服务端/命令行场景。',
         level: 'warn',
     },
@@ -149,7 +150,7 @@ const RULES = [
     },
     {
         id: 'exit-code',
-        re: /Exit Code:\s*(-?\d+|0x[0-9A-Fa-f]+)/,
+        re: /Exit Code:\s*(?!0(?:\s|$))(-?\d+|0x[0-9A-Fa-f]+)/,
         title: '游戏异常退出',
         solution: '退出码能帮助定位问题：-1073741819(0xC0000005) 多为显卡驱动或模组访问冲突；-1073740791(0xC0000409) 多为驱动 / 系统组件问题；-1 常见于强制关闭。请更新显卡驱动并减少模组。',
         level: 'error',
@@ -193,7 +194,7 @@ const RULES = [
         id: 'auth',
         re: /Authentication servers are down|Invalid session|Failed to login|Invalid credentials/i,
         title: '登录 / 验证失败',
-        solution: '本启动器默认使用离线登录，无法进入正版服务器。若要联机正版服务器，请使用正版账号登录其他启动器，或在服务器配置中开启离线模式。',
+        solution: '进入正版服务器需要使用微软正版账号：请点击主页右上角「账号」登录或刷新微软账号令牌；若为离线局域网/自建服联机，请确认服务器已设置 online-mode=false。',
         level: 'warn',
     },
     {
@@ -220,12 +221,15 @@ const RULES = [
 ];
 
 function parseMemory(text) {
-    const m = text.match(/--?Xmx\s*(\d+)([mMgG])?/);
-    const m2 = text.match(/JVM Flags:.*?-Xmx(\d+)([mMgG])/);
+    const m = text.match(/--?Xmx\s*(\d+)([kKmMgG])?/);
+    const m2 = text.match(/JVM Flags:[^\n]*?-Xmx(\d+)([kKmMgG])?/);
     const src = m || m2;
     if (!src) return null;
     let n = parseInt(src[1], 10);
-    if (src[2] && src[2].toLowerCase() === 'g') n *= 1024;
+    const unit = (src[2] || '').toLowerCase();
+    if (unit === 'g') n *= 1024;
+    else if (unit === 'k') n = Math.round(n / 1024);
+    else if (!unit && n > 65536) n = Math.round(n / (1024 * 1024));
     return n;
 }
 
@@ -236,20 +240,20 @@ function parseJavaVersion(text) {
 
 function extractMods(text) {
     const mods = new Set();
-    // 常见格式: "mod_name 1.2.3" / "Mod: xxx" / " - modid@version"
     const patterns = [
         /\b([a-z0-9_-]+)\s+v?(\d+\.\d+(?:\.\d+)?[^\s,)]*)\s+(?:from|requires|is not installed)/gi,
         /Mod File:\s*([^\n]+\.jar)/gi,
         /at\s+([a-z][a-z0-9_]*(?:\.[a-z0-9_]+){2,})/gi,
     ];
     for (const re of patterns) {
+        if (mods.size >= 12) break;
         let m;
         while ((m = re.exec(text))) {
             const v = m[1].trim();
             if (v.length < 3) continue;
             if (/^(java|javax|sun|jdk|net\.minecraft|com\.mojang|org\.lwjgl|org\.apache|io\.netty|net\.fabricmc|org\.spongepowered|cpw\.mods|com\.electron|org\.slf4j|org\.objectweb|net\.neoforged|net\.minecraftforge)/i.test(v)) continue;
             mods.add(v.slice(0, 80));
-            if (mods.size > 12) break;
+            if (mods.size >= 12) break;
         }
     }
     return [...mods];
@@ -303,27 +307,43 @@ async function analyzeFile(filePath) {
     const stat = fs.statSync(filePath);
     const maxBytes = 4 * 1024 * 1024;
     let text;
-    if (stat.size > maxBytes) {
+    if (/\.gz$/i.test(filePath)) {
+        if (stat.size > 16 * 1024 * 1024) throw new Error('压缩日志文件过大');
+        const raw = fs.readFileSync(filePath);
+        const unzipped = zlib.gunzipSync(raw, { maxOutputLength: 16 * 1024 * 1024 });
+        text = unzipped.length > maxBytes
+            ? unzipped.subarray(0, 65536).toString('utf8') + '\n...\n' + unzipped.subarray(unzipped.length - (maxBytes - 65536)).toString('utf8')
+            : unzipped.toString('utf8');
+    } else if (stat.size > maxBytes) {
+        // 保留头部 64KB（含 Java/JVM 环境信息）与尾部 3.5MB（含崩溃堆栈）
         const fd = fs.openSync(filePath, 'r');
-        const buf = Buffer.alloc(maxBytes);
-        fs.readSync(fd, buf, 0, maxBytes, stat.size - maxBytes);
-        fs.closeSync(fd);
-        text = buf.toString('utf8');
+        try {
+            const headLen = 65536;
+            const tailLen = maxBytes - headLen;
+            const headBuf = Buffer.alloc(headLen);
+            const tailBuf = Buffer.alloc(tailLen);
+            fs.readSync(fd, headBuf, 0, headLen, 0);
+            fs.readSync(fd, tailBuf, 0, tailLen, stat.size - tailLen);
+            text = headBuf.toString('utf8') + '\n...\n' + tailBuf.toString('utf8');
+        } finally {
+            fs.closeSync(fd);
+        }
     } else {
         text = fs.readFileSync(filePath, 'utf8');
     }
     return analyzeText(text, { file: filePath, size: stat.size });
 }
 
-/** 分析游戏目录下最新的日志 / 崩溃报告 */
+/** 分析游戏目录下最新的日志 / 崩溃报告（同批次优先崩溃报告） */
 async function analyzeGameDir(gameDir) {
     const candidates = [];
+    const statMtime = (p) => { try { return fs.statSync(p).mtimeMs; } catch { return 0; } };
     const crashDir = path.join(gameDir, 'crash-reports');
     if (fs.existsSync(crashDir)) {
         for (const e of await listDir(crashDir)) {
             if (e.isFile() && /\.txt$/i.test(e.name)) {
                 const p = path.join(crashDir, e.name);
-                candidates.push({ path: p, mtime: fs.statSync(p).mtimeMs, kind: 'crash' });
+                candidates.push({ path: p, mtime: statMtime(p), kind: 'crash' });
             }
         }
     }
@@ -331,18 +351,21 @@ async function analyzeGameDir(gameDir) {
     if (fs.existsSync(logsDir)) {
         for (const name of ['latest.log', 'debug.log']) {
             const p = path.join(logsDir, name);
-            if (isFile(p)) candidates.push({ path: p, mtime: fs.statSync(p).mtimeMs, kind: 'log' });
+            if (isFile(p)) candidates.push({ path: p, mtime: statMtime(p), kind: 'log' });
         }
         for (const e of await listDir(logsDir)) {
             if (e.isFile() && /^pcln-.*\.log$/i.test(e.name)) {
                 const p = path.join(logsDir, e.name);
-                candidates.push({ path: p, mtime: fs.statSync(p).mtimeMs, kind: 'launcher-log' });
+                candidates.push({ path: p, mtime: statMtime(p), kind: 'launcher-log' });
             }
         }
     }
     candidates.sort((a, b) => b.mtime - a.mtime);
     if (!candidates.length) return null;
-    const best = candidates[0];
+    // 若存在与最新日志时间差在 2 分钟内的 crash-report，优先分析 crash-report
+    const newestMtime = candidates[0].mtime;
+    const recentCrash = candidates.find((c) => c.kind === 'crash' && newestMtime - c.mtime <= 2 * 60 * 1000);
+    const best = recentCrash || candidates[0];
     const result = await analyzeFile(best.path);
     result.meta.kind = best.kind;
     result.meta.mtime = best.mtime;

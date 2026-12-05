@@ -16,6 +16,9 @@ const state = {
 
 function defaultDataDir() {
     if (process.env.PCLN_DATA_DIR) return process.env.PCLN_DATA_DIR;
+    if (process.platform === 'darwin') {
+        return path.join(os.homedir(), 'Library', 'Application Support', 'PlainCraftLauncher');
+    }
     const base = process.env.APPDATA || path.join(os.homedir(), '.config');
     return path.join(base, 'PlainCraftLauncher');
 }
@@ -24,6 +27,12 @@ function defaultGameDir() {
     if (process.env.PCLN_GAME_DIR) return process.env.PCLN_GAME_DIR;
     if (process.platform === 'win32') {
         return path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), '.minecraft');
+    }
+    if (process.platform === 'darwin') {
+        const official = path.join(os.homedir(), 'Library', 'Application Support', 'minecraft');
+        const legacy = path.join(os.homedir(), '.minecraft');
+        if (!fs.existsSync(official) && fs.existsSync(legacy)) return legacy;
+        return official;
     }
     return path.join(os.homedir(), '.minecraft');
 }
@@ -78,22 +87,50 @@ Object.defineProperties(paths, {
     packsDir: { get: () => path.join(getGameDir(), 'packs') },
 });
 
+const WIN_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
+function isSafeId(id) {
+    if (typeof id !== 'string') return false;
+    const s = id.trim();
+    if (!s || s === '.' || s === '..') return false;
+    if (/[\\/\x00-\x1f]/.test(s)) return false;
+    if (s.includes('..') && path.basename(s) !== s) return false;
+    if (process.platform === 'win32' && (/[<>:"|?*]/.test(s) || WIN_RESERVED_RE.test(s))) return false;
+    return true;
+}
+
+function assertSafeId(id, label = '名称') {
+    if (!isSafeId(id)) throw new Error(`无效的${label}: ${String(id)}`);
+    return id;
+}
+
+function assertWithin(baseDir, targetPath, label = '路径', allowEqual = false) {
+    const base = path.resolve(baseDir);
+    const target = path.resolve(targetPath);
+    const rel = path.relative(base, target);
+    const invalid = (!allowEqual && rel === '') || rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel);
+    if (invalid) throw new Error(`非法的${label}（超出允许目录）`);
+    return target;
+}
+
 /** 某个版本的目录 */
 function versionDir(id) {
-    return path.join(getGameDir(), 'versions', id);
+    assertSafeId(id, '版本 ID');
+    return assertWithin(paths.versionsDir, path.join(paths.versionsDir, id), '版本目录');
 }
 
 /** 某个版本隔离后的游戏目录（整合包隔离模式会用到） */
 function versionGameDir(id) {
-    return path.join(getGameDir(), 'versions', id);
+    return versionDir(id);
 }
 
 function safeFileName(name, fallback = 'untitled') {
-    const s = String(name || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '').trim();
+    let s = String(name || '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/[. ]+$/, '').replace(/^\.+/, '').trim();
+    if (!s || s === '.' || s === '..' || WIN_RESERVED_RE.test(s)) s = s ? '_' + s : fallback;
     return s || fallback;
 }
 
 module.exports = {
     initPaths, getDataDir, getGameDir, setGameDir, paths, versionDir, versionGameDir,
-    ensureDir, defaultGameDir, defaultDataDir, safeFileName,
+    ensureDir, defaultGameDir, defaultDataDir, safeFileName, isSafeId, assertSafeId, assertWithin,
 };

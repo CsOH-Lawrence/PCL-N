@@ -1,30 +1,29 @@
 'use strict';
-/** preload：向渲染进程暴露受控 API */
-const { contextBridge, ipcRenderer } = require('electron');
+/** preload：向渲染进程暴露受控 API（兼容 sandbox: true） */
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 
 const invoke = (channel, payload) => ipcRenderer.invoke(channel, payload);
 
-const listeners = new Map();
 function on(channel, handler) {
     const wrapped = (_e, data) => handler(data);
     ipcRenderer.on(channel, wrapped);
-    listeners.set(handler, { channel, wrapped });
-    return () => {
-        ipcRenderer.removeListener(channel, wrapped);
-        listeners.delete(handler);
-    };
+    return () => ipcRenderer.removeListener(channel, wrapped);
 }
 
 contextBridge.exposeInMainWorld('pcln', {
     // 基础信息
     info: () => invoke('app:info'),
+    consumeOpenFile: () => invoke('app:consumeOpenFile'),
+    onOpenFile: (cb) => on('app:openFile', cb),
     openExternal: (url) => invoke('app:openExternal', url),
     logFile: () => invoke('app:logFile'),
     logs: (limit) => invoke('app:logs', limit),
+    getPathForFile: (file) => (webUtils && typeof webUtils.getPathForFile === 'function' ? webUtils.getPathForFile(file) : (file?.path || '')),
 
     // 窗口控制
     windowMinimize: () => invoke('window:minimize'),
     windowMaximize: () => invoke('window:maximize'),
+    windowReset: () => invoke('window:reset'),
     windowClose: () => invoke('window:close'),
     windowState: () => invoke('window:state'),
     onWindowState: (cb) => on('window:state', cb),
@@ -41,6 +40,7 @@ contextBridge.exposeInMainWorld('pcln', {
     versionDelete: (id, onlySettings) => invoke('versions:delete', { id, onlySettings }),
     versionRename: (id, name) => invoke('versions:rename', { id, name }),
     versionIcon: (id) => invoke('versions:icon', id),
+    readVersionLog: (id) => invoke('versions:readLog', id),
     installVanilla: (id) => invoke('versions:install', { id }),
     verifyVersion: (id) => invoke('versions:verify', { id }),
     installLoader: (payload) => invoke('versions:installLoader', payload),
@@ -50,6 +50,7 @@ contextBridge.exposeInMainWorld('pcln', {
     mods: (id) => invoke('mods:list', id),
     modToggle: (filePath) => invoke('mods:toggle', filePath),
     modDelete: (filePath) => invoke('mods:delete', filePath),
+    importModFile: (versionId, filePath) => invoke('mods:importFile', { versionId, filePath }),
     resourcePacks: (id) => invoke('packs:resource', id),
     shaderPacks: (id) => invoke('packs:shader', id),
     datapacks: (id, world) => invoke('packs:datapack', { id, world }),
@@ -109,5 +110,4 @@ contextBridge.exposeInMainWorld('pcln', {
     onLaunchExit: (cb) => on('launch:exit', cb),
     onLaunchStarted: (cb) => on('launch:started', cb),
     onLogLine: (cb) => on('log:line', cb),
-    onToast: (cb) => on('app:toast', cb),
 });

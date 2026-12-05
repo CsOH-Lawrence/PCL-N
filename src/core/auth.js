@@ -11,10 +11,70 @@ const crypto = require('crypto');
 const { EventEmitter } = require('events');
 const { paths } = require('./paths');
 const { createLogger } = require('./log');
-const { readJsonSync, exists } = require('./fsutil');
+const { readJsonSync, writeJsonSync: fsWriteJsonSync, exists } = require('./fsutil');
 
 const log = createLogger('auth');
 const bus = new EventEmitter();
+
+function getSafeStorage() {
+    try {
+        const electron = require('electron');
+        if (electron?.safeStorage?.isEncryptionAvailable?.()) return electron.safeStorage;
+    } catch { /* 非 Electron 环境 */ }
+    return null;
+}
+
+function encryptSecret(plain) {
+    if (!plain) return '';
+    const ss = getSafeStorage();
+    if (!ss) return plain;
+    try {
+        return 'enc:' + ss.encryptString(String(plain)).toString('base64');
+    } catch {
+        return plain;
+    }
+}
+
+function decryptSecret(val) {
+    if (!val || typeof val !== 'string') return '';
+    if (!val.startsWith('enc:')) return val;
+    const ss = getSafeStorage();
+    if (!ss) return '';
+    try {
+        return ss.decryptString(Buffer.from(val.slice(4), 'base64'));
+    } catch (e) {
+        log.warn('令牌解密失败，需要重新登录', e);
+        return '';
+    }
+}
+
+function serializeState(s) {
+    return {
+        ...s,
+        accounts: s.accounts.map((a) => {
+            if (a.type !== 'microsoft') return a;
+            return {
+                ...a,
+                accessToken: encryptSecret(a.accessToken),
+                refreshToken: encryptSecret(a.refreshToken),
+            };
+        }),
+    };
+}
+
+function deserializeState(raw) {
+    const accounts = raw.accounts.filter((a) => a && a.type && a.name).map((a) => {
+        if (a.type !== 'microsoft') return a;
+        return {
+            ...a,
+            accessToken: decryptSecret(a.accessToken),
+            refreshToken: decryptSecret(a.refreshToken),
+        };
+    });
+    let activeId = raw.activeId || '';
+    if (!accounts.some((a) => a.id === activeId)) activeId = accounts[0]?.id || '';
+    return { accounts, activeId, autoLogin: raw.autoLogin !== false };
+}
 
 // 官方启动器公开的 Xbox Live 客户端 ID（社区启动器通用）
 const CLIENT_ID = '00000000402b5328';
@@ -38,6 +98,7 @@ const XSTS_ERRORS = {
 
 let state = { accounts: [], activeId: '', autoLogin: true };
 let loaded = false;
+const refreshInFlight = new Map();
 
 function accountsFile() {
     return path.join(paths.dataDir, 'accounts.json');
@@ -50,13 +111,7 @@ function load() {
         if (exists(accountsFile())) {
             const raw = readJsonSync(accountsFile(), null);
             if (raw && Array.isArray(raw.accounts)) {
-                state = {
-                    accounts: raw.accounts.filter((a) => a && a.type && a.name),
-                    activeId: raw.activeId || '',
-                    autoLogin: raw.autoLogin !== false,
-                };
-                if (!state.accounts.some((a) => a.id === state.activeId)) state.activeId = state.accounts[0]?.id || '';
-                if (!state.activeId && state.accounts.length) state.activeId = state.accounts[0].id;
+                state = deserializeState(raw);
             }
         }
     } catch (e) {
@@ -67,19 +122,12 @@ function load() {
 
 function save() {
     try {
-        writeJsonSync(accountsFile(), state);
+        fsWriteJsonSync(accountsFile(), serializeState(state));
         try { fs.chmodSync(accountsFile(), 0o600); } catch { /* Windows 忽略 */ }
     } catch (e) {
         log.error('账号保存失败', e);
     }
     bus.emit('change', publicState());
-}
-
-function writeJsonSync(file, data) {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    const tmp = file + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-    fs.renameSync(tmp, file);
 }
 
 function offlineUuid(name) {
@@ -131,9 +179,9 @@ function getById(id) {
 
 function addOffline(name) {
     load();
-    const clean = String(name || '').trim().slice(0, 16);
+    const clean = String(name || '').trim();
     if (!clean) throw new Error('用户名不能为空');
-    if (!/^[A-Za-z0-9_\u4e00-\u9fa5]{1,16}$/.test(clean)) {
+    if (clean.length > 16 || !/^[A-Za-z0-9_\u4e00-\u9fa5]{1,16}$/.test(clean)) {
         throw new Error('用户名只能包含字母、数字、下划线或中文，长度 1~16');
     }
     if (state.accounts.some((a) => a.type === 'offline' && a.name.toLowerCase() === clean.toLowerCase())) {
@@ -156,7 +204,7 @@ function addOffline(name) {
 
 /* ---------------------------- 微软正版登录 ---------------------------- */
 
-function buildAuthUrl() {
+function buildAuthUrl(oauthState) {
     const params = new URLSearchParams({
         client_id: CLIENT_ID,
         response_type: 'code',
@@ -165,20 +213,29 @@ function buildAuthUrl() {
         prompt: 'select_account',
         locale: 'zh_CN',
     });
+    if (oauthState) params.set('state', String(oauthState));
     return `https://login.live.com/oauth20_authorize.srf?${params.toString()}`;
 }
 
 function isRedirect(url) {
-    return String(url).toLowerCase().startsWith('https://login.live.com/oauth20_desktop.srf');
+    try {
+        const u = new URL(String(url));
+        return u.origin === 'https://login.live.com' && u.pathname.toLowerCase() === '/oauth20_desktop.srf';
+    } catch {
+        return false;
+    }
 }
 
-function extractCode(url) {
+function extractCode(url, expectedState) {
     try {
         const u = new URL(url);
         const err = u.searchParams.get('error');
         if (err) {
             const desc = u.searchParams.get('error_description') || err;
             throw new Error('微软登录被拒绝：' + desc);
+        }
+        if (expectedState && u.searchParams.get('state') !== expectedState) {
+            throw new Error('微软登录状态校验失败（state 不匹配），请重试');
         }
         return u.searchParams.get('code');
     } catch (e) {
@@ -187,8 +244,23 @@ function extractCode(url) {
     }
 }
 
+async function fetchWithTimeout(url, options = {}, timeoutMs = 20000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(new Error('请求超时')), timeoutMs);
+    try {
+        return await fetch(url, { ...options, signal: controller.signal });
+    } catch (e) {
+        if (e.name === 'AbortError' || /aborted|超时/i.test(e.message)) {
+            throw new Error('连接微软认证服务器超时，请检查网络');
+        }
+        throw e;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
 async function postJson(url, body, headers = {}) {
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...headers },
         body: JSON.stringify(body),
@@ -207,7 +279,7 @@ async function postJson(url, body, headers = {}) {
 }
 
 async function postForm(url, data) {
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: new URLSearchParams(data).toString(),
@@ -236,7 +308,7 @@ async function loginWithCode(code) {
             scope: SCOPE,
         });
     } catch (e) {
-        if (/invalid_grant|invalid code|code.*(expired|not valid)/i.test(e.message)) {
+        if (e.body?.error === 'invalid_grant' || /invalid_grant|invalid code|code.*(expired|not valid)/i.test(e.message)) {
             throw new Error('微软登录失败：授权码无效或已过期，请重新登录');
         }
         throw new Error('微软登录失败：' + e.message);
@@ -245,28 +317,42 @@ async function loginWithCode(code) {
     return finishLogin(token);
 }
 
-/** 用 refresh_token 静默刷新（自动登录核心） */
+/** 用 refresh_token 静默刷新（自动登录核心，带同账号并发去重） */
 async function refreshMicrosoft(account) {
-    if (!account?.refreshToken) throw new Error('该账号没有保存的登录凭据，请重新登录');
-    let token;
-    try {
-        token = await postForm(TOKEN_URL, {
-            client_id: CLIENT_ID,
-            grant_type: 'refresh_token',
-            refresh_token: account.refreshToken,
-            redirect_uri: REDIRECT_URI,
-            scope: SCOPE,
-        });
-    } catch (e) {
-        if (String(e.message).includes('invalid_grant')) {
-            const err = new Error('登录凭据已失效，请重新登录微软账号');
-            err.code = 'REAUTH';
-            throw err;
-        }
-        throw e;
+    if (!account?.refreshToken) {
+        const err = new Error('该账号没有保存的登录凭据，请重新登录');
+        err.code = 'REAUTH';
+        throw err;
     }
-    if (!token?.access_token) throw new Error('刷新令牌失败');
-    return finishLogin(token, account);
+    const existingPromise = refreshInFlight.get(account.id);
+    if (existingPromise) return existingPromise;
+    const job = (async () => {
+        let token;
+        try {
+            token = await postForm(TOKEN_URL, {
+                client_id: CLIENT_ID,
+                grant_type: 'refresh_token',
+                refresh_token: account.refreshToken,
+                redirect_uri: REDIRECT_URI,
+                scope: SCOPE,
+            });
+        } catch (e) {
+            if (e.body?.error === 'invalid_grant' || /invalid_grant/i.test(String(e.message))) {
+                const err = new Error('登录凭据已失效，请重新登录微软账号');
+                err.code = 'REAUTH';
+                throw err;
+            }
+            throw e;
+        }
+        if (!token?.access_token) throw new Error('刷新令牌失败');
+        return finishLogin(token, account);
+    })();
+    refreshInFlight.set(account.id, job);
+    try {
+        return await job;
+    } finally {
+        refreshInFlight.delete(account.id);
+    }
 }
 
 async function finishLogin(msToken, existing = null) {
@@ -306,7 +392,7 @@ async function finishLogin(msToken, existing = null) {
     if (!mc?.access_token) throw new Error('Minecraft 登录失败');
 
     // 4) 查询游戏档案（同时校验是否拥有游戏）
-    const res = await fetch(MC_PROFILE_URL, { headers: { Authorization: 'Bearer ' + mc.access_token } });
+    const res = await fetchWithTimeout(MC_PROFILE_URL, { headers: { Authorization: 'Bearer ' + mc.access_token } });
     if (res.status === 404) throw new Error('该微软账号没有购买 Minecraft（或档案未创建）');
     if (!res.ok) throw new Error('无法获取 Minecraft 档案（HTTP ' + res.status + '）');
     const profile = await res.json();
@@ -326,11 +412,17 @@ async function finishLogin(msToken, existing = null) {
 
     load();
     const idx = state.accounts.findIndex((a) => a.id === account.id || (a.type === 'microsoft' && a.uuid === account.uuid));
-    if (idx >= 0) state.accounts[idx] = account;
-    else state.accounts.push(account);
-    state.activeId = account.id;
+    if (existing) {
+        // 刷新场景：若刷新期间账号已被删除则不复活，也不篡改用户当前选中的 activeId
+        if (idx < 0) return null;
+        state.accounts[idx] = account;
+    } else {
+        if (idx >= 0) state.accounts[idx] = account;
+        else state.accounts.push(account);
+        state.activeId = account.id;
+    }
     save();
-    log.info(`微软账号登录成功：${account.name} (${account.uuid})`);
+    log.info(`微软账号${existing ? '令牌刷新' : '登录'}成功：${account.name} (${account.uuid})`);
     return publicAccount(account);
 }
 

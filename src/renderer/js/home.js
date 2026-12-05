@@ -1,4 +1,4 @@
-/* 主页：版本卡片、启动、版本设置、模组管理 */
+/* 主页：版本卡片、启动/停止、版本设置、模组管理、整合包导入 */
 (function () {
     const App = window.App;
     const I = window.Icons;
@@ -12,10 +12,10 @@
         let list = App.state.versions.slice();
         if (h.query) {
             const q = h.query.toLowerCase();
-            list = list.filter((v) => v.id.toLowerCase().includes(q) || (v.mcVersion || '').includes(q) || (v.loader || '').includes(q));
+            list = list.filter((v) => v.id.toLowerCase().includes(q) || (v.mcVersion || '').toLowerCase().includes(q) || (v.loader || '').toLowerCase().includes(q));
         }
         if (h.sort === 'name') list.sort((a, b) => a.id.localeCompare(b.id, 'zh-CN'));
-        else if (h.sort === 'version') list.sort((a, b) => String(b.mcVersion).localeCompare(String(a.mcVersion), 'zh-CN', { numeric: true }));
+        else if (h.sort === 'version') list.sort((a, b) => String(b.mcVersion || '').localeCompare(String(a.mcVersion || ''), 'zh-CN', { numeric: true }));
         return list;
     }
 
@@ -29,7 +29,7 @@
         const running = App.state.running && App.state.running.id === v.id;
         const active = v.id === App.state.selectedVersion;
         return `
-        <div class="version-card ${active ? 'active' : ''}" data-act="select-version" data-id="${esc(v.id)}">
+        <div class="version-card ${active ? 'active' : ''}" data-act="select-version" data-id="${esc(v.id)}" tabindex="0" role="button">
             ${App.versionIconHtml(v)}
             <div class="version-main">
                 <div class="version-name" title="${esc(v.id)}">${esc(v.id)}</div>
@@ -43,43 +43,52 @@
                     ${v.isolation === 'version' ? '<span class="badge">隔离</span>' : ''}
                     ${running ? '<span class="badge badge-green">运行中</span>' : ''}
                 </div>
-                <button class="version-play" data-act="launch" data-id="${esc(v.id)}">${I.play}<span>${running ? '运行中' : '启动'}</span></button>
+                <button class="version-play" data-act="launch" data-id="${esc(v.id)}" ${running ? 'disabled' : ''}>${I.play}<span>${running ? '运行中' : '启动'}</span></button>
             </div>
-            <button class="version-more" data-act="version-more" data-id="${esc(v.id)}" title="更多操作">${I.more}</button>
+            <button class="version-more" data-act="version-more" data-id="${esc(v.id)}" title="更多操作" aria-label="更多操作">${I.more}</button>
         </div>`;
     }
 
     function heroSection() {
-        const cfg = App.state.config;
+        const cfg = App.state.config || {};
         const v = App.state.versions.find((x) => x.id === App.state.selectedVersion);
         const running = App.state.running;
         if (!v) {
             return `<div class="hero">
-                <div class="hero-account">${App.accountChipHtml ? App.accountChipHtml() : ''}</div>
-                <h2>欢迎使用 PCL-N</h2>
-                <div class="hero-sub">还没有安装任何游戏版本，去下载页安装一个吧</div>
+                <div class="hero-top-row">
+                    <h2>欢迎使用 PCL-N</h2>
+                    <div class="hero-account">${App.accountChipHtml ? App.accountChipHtml() : ''}</div>
+                </div>
+                <div class="hero-sub">还没有安装任何游戏版本，去下载页安装一个，或直接拖入 .mrpack 整合包</div>
                 <div class="hero-row">
                     <button class="btn-launch" data-act="go" data-page="download">${I.download}<span>下载游戏版本</span></button>
                     <button class="hero-chip" data-act="import-modpack">${I.package}<span>导入整合包</span></button>
                 </div>
             </div>`;
         }
-        return `<div class="hero">
-            <div class="hero-account">${App.accountChipHtml ? App.accountChipHtml() : ''}</div>
-            <h2>${esc(v.id)}</h2>
+        const autoMb = App.state.info?.autoMemoryMb || 4096;
+        const memMb = cfg.java?.memoryMode === 'auto' ? autoMb : (cfg.java?.maxMemory || 4096);
+        const memText = `${(memMb / 1024).toFixed(1)} GB${cfg.java?.memoryMode === 'auto' ? ' (自动)' : ''}`;
+        return `<div class="hero ${running ? 'is-running' : ''}">
+            <div class="hero-top-row">
+                <h2 title="${esc(v.id)}">${esc(v.id)}</h2>
+                <div class="hero-account">${App.accountChipHtml ? App.accountChipHtml() : ''}</div>
+            </div>
             <div class="hero-sub">
-                Minecraft ${esc(v.mcVersion || '')} · ${esc(App.loaderName(v.loader))}
-                ${v.modCount ? ` · ${v.modCount} 个模组` : ''}
-                ${v.javaVersion ? ` · Java ${v.javaVersion}` : ''}
-                · 内存 ${Math.round((cfg.java.maxMemory || 4096) / 1024 * 10) / 10} GB
+                <span>Minecraft ${esc(v.mcVersion || '未知')}</span>
+                <span>·</span><span>${esc(App.loaderName(v.loader))}</span>
+                ${v.modCount ? `<span>·</span><span>${v.modCount} 个模组</span>` : ''}
+                ${v.javaVersion ? `<span>·</span><span>Java ${esc(v.javaVersion)}</span>` : ''}
+                <span>·</span><span>内存 ${esc(memText)}</span>
             </div>
             <div class="hero-row">
-                <button class="btn-launch" data-act="launch" data-id="${esc(v.id)}" ${running ? 'disabled' : ''}>
-                    ${running ? '<span class="spinner"></span>' : I.play}<span>${running ? '游戏运行中' : '启动游戏'}</span>
-                </button>
+                ${running
+                    ? `<button class="btn-launch running" disabled><span class="pulse-dot"></span><span>游戏运行中</span></button>
+                       <button class="hero-chip hero-chip-danger" data-act="kill-game" title="强制结束游戏进程">${I.close}<span>结束游戏</span></button>`
+                    : `<button class="btn-launch" data-act="launch" data-id="${esc(v.id)}">${I.play}<span>启动游戏</span></button>`}
                 <button class="hero-chip" data-act="version-settings" data-id="${esc(v.id)}">${I.settings}<span>版本设置</span></button>
                 <button class="hero-chip" data-act="open-folder" data-path="${esc(v.gameDir)}">${I.folder}<span>游戏目录</span></button>
-                <button class="hero-chip" data-act="mods-manage" data-id="${esc(v.id)}">${I.package}<span>模组管理</span></button>
+                <button class="hero-chip" data-act="mods-manage" data-id="${esc(v.id)}">${I.package}<span>内容管理</span></button>
             </div>
         </div>`;
     }
@@ -91,34 +100,41 @@
             <div class="card mini-card">
                 <div class="mini-title">快速安装</div>
                 <div class="mini-list">
-                    <div class="mini-item"><span class="dot"></span><b>最新正式版</b><button class="mini-btn" data-act="install-latest" data-type="release">安装</button></div>
-                    <div class="mini-item"><span class="dot" style="background:var(--orange)"></span><b>最新快照</b><button class="mini-btn" data-act="install-latest" data-type="snapshot">安装</button></div>
-                    <div class="mini-item"><span class="dot" style="background:var(--purple)"></span><b>模组加载器</b><button class="mini-btn" data-act="go" data-page="download" data-tab="loader">前往</button></div>
+                    <div class="mini-item"><span class="dot"></span><b>最新正式版</b><span class="grow"></span><button class="mini-btn" data-act="install-latest" data-type="release">安装</button></div>
+                    <div class="mini-item"><span class="dot" style="background:var(--orange)"></span><b>最新快照</b><span class="grow"></span><button class="mini-btn" data-act="install-latest" data-type="snapshot">安装</button></div>
+                    <div class="mini-item"><span class="dot" style="background:var(--purple)"></span><b>模组加载器</b><span class="grow"></span><button class="mini-btn" data-act="go" data-page="download" data-tab="loader">前往</button></div>
                 </div>
             </div>
             <div class="card mini-card">
                 <div class="mini-title">本机状态</div>
                 <div class="mini-list">
                     <div class="mini-item"><b>${versions.length}</b> 个已安装版本</div>
-                    <div class="mini-item"><b>${versions.reduce((s, v) => s + (v.modCount || 0), 0)}</b> 个模组文件</div>
+                    <div class="mini-item"><b>${versions.reduce((s, v) => s + (v.modCount || 0), 0)}</b> 个隔离模组文件</div>
                     <div class="mini-item"><b>${esc(App.loaderName(versions[0]?.loader || 'vanilla'))}</b> 最近使用加载器</div>
-                    <div class="mini-item">${running ? `<span class="badge badge-green">游戏运行中</span>` : '<span class="badge badge-gray">游戏未启动</span>'}</div>
+                    <div class="mini-item">${running ? `<span class="badge badge-green">运行中 · ${esc(running.id)}</span>` : '<span class="badge badge-gray">游戏未启动</span>'}</div>
                 </div>
             </div>
             <div class="card mini-card">
-                <div class="mini-title">小提示</div>
+                <div class="mini-title">快捷操作</div>
                 <div class="sub" style="line-height:1.65;font-size:11.5px">
-                    下载模组时会自动安装前置依赖；整合包会创建独立的隔离版本，不会污染其他存档。
+                    直接将 <b>.mrpack / .zip</b> 整合包、<b>.jar</b> 模组或 <b>.log</b> 崩溃报告拖入窗口即可快速处理。
                 </div>
                 <div class="spacer"></div>
-                <button class="btn btn-sm btn-block" data-act="go" data-page="help">查看错误百科</button>
+                <button class="btn btn-sm btn-block" data-act="go" data-page="help">${I.book}崩溃分析与错误百科</button>
             </div>
         </div>`;
     }
 
+    function renderVersionGrid(container) {
+        const list = filteredVersions();
+        container.innerHTML = list.length
+            ? `<div class="version-grid">${list.map(versionCard).join('')}</div>`
+            : `<div class="empty"><b>${App.state.versions.length ? '没有匹配的版本' : '还没有安装任何版本'}</b>${App.state.versions.length ? '换个关键词试试' : '点击右上角「安装新版本」或拖入整合包开始'}</div>`;
+        App.loadVersionIcons(container);
+    }
+
     function render() {
         const page = document.getElementById('page-home');
-        const list = filteredVersions();
         page.innerHTML = `
             <div class="home-layout">
                 <div class="home-main">
@@ -128,27 +144,34 @@
                             <div class="h1">游戏版本</div>
                             <span class="muted">${App.state.versions.length} 个版本</span>
                             <span class="grow"></span>
-                            <button class="btn" data-act="go" data-page="download">${I.plus}安装新版本</button>
+                            <button class="btn btn-primary" data-act="go" data-page="download">${I.plus}安装新版本</button>
                             <button class="btn" data-act="import-modpack">${I.package}导入整合包</button>
-                            <button class="btn btn-icon" data-act="refresh-versions" title="刷新版本列表">${I.refresh}</button>
+                            <button class="btn btn-icon" data-act="refresh-versions" title="刷新版本列表 (F5)" aria-label="刷新版本列表">${I.refresh}</button>
                         </div>
                         <div class="dl-toolbar" style="margin-bottom:10px">
-                            <div class="search-box">${I.search}<input class="input" placeholder="搜索版本…" value="${esc(App.state.home.query)}" data-act-change="home-search"></div>
-                            <select class="select" data-act-change="home-sort" style="width:118px">
+                            <div class="search-box">${I.search}<input class="input" id="home-search-input" placeholder="搜索版本 / 加载器…" value="${esc(App.state.home.query)}"></div>
+                            <select class="select" data-act-change="home-sort" style="width:124px" aria-label="排序方式">
                                 <option value="recent" ${App.state.home.sort === 'recent' ? 'selected' : ''}>最近游玩</option>
                                 <option value="name" ${App.state.home.sort === 'name' ? 'selected' : ''}>按名称</option>
                                 <option value="version" ${App.state.home.sort === 'version' ? 'selected' : ''}>按游戏版本</option>
                             </select>
                             <span class="grow"></span>
-                            <span class="muted">${App.state.versions.length ? '单击卡片切换版本，双击直接启动' : ''}</span>
+                            <span class="muted">${App.state.versions.length ? '单击切换版本 · 双击直接启动' : ''}</span>
                         </div>
-                        ${list.length ? `<div class="version-grid">${list.map(versionCard).join('')}</div>`
-                            : `<div class="empty"><b>${App.state.versions.length ? '没有匹配的版本' : '还没有安装任何版本'}</b>${App.state.versions.length ? '换个关键词试试' : '点击右上角「安装新版本」开始'}</div>`}
+                        <div id="home-version-list"></div>
                     </div>
                 </div>
                 ${sidePanel()}
             </div>`;
-        App.loadVersionIcons(page);
+        const gridHost = document.getElementById('home-version-list');
+        if (gridHost) renderVersionGrid(gridHost);
+        const searchInput = document.getElementById('home-search-input');
+        if (searchInput) {
+            searchInput.addEventListener('input', () => {
+                App.state.home.query = searchInput.value.trim();
+                if (gridHost) renderVersionGrid(gridHost);
+            });
+        }
     }
 
     /* ----------------------------- 交互动作 ----------------------------- */
@@ -161,26 +184,25 @@
         App.selectVersion(el.dataset.id);
     });
 
-    // 双击版本卡片直接启动
     App.on('launch', async (el) => {
         const id = el.dataset.id || App.state.selectedVersion;
-        try { await App.launchVersion(id); } catch { /* 已提示 */ }
+        try { await App.launchVersion(id); } catch { /* 已在 launchVersion 中提示 */ }
     });
 
+    App.on('kill-game', () => App.killGame());
+
     App.on('refresh-versions', async () => {
+        App.clearIconCache();
         await App.refreshVersions();
         App.renderPage();
         App.toast('版本列表已刷新', 'success');
     });
 
-    App.on('home-search', (el) => {
-        App.state.home.query = el.value.trim();
-        App.renderPage();
-        // 保持焦点
-        const input = document.querySelector('[data-act-change="home-search"]');
-        if (input) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
+    App.on('home-sort', (el) => {
+        App.state.home.sort = el.value;
+        const gridHost = document.getElementById('home-version-list');
+        if (gridHost) renderVersionGrid(gridHost);
     });
-    App.on('home-sort', (el) => { App.state.home.sort = el.value; App.renderPage(); });
 
     App.on('install-latest', async (el) => {
         const type = el.dataset.type || 'release';
@@ -190,7 +212,7 @@
         App.renderPage();
     });
 
-    App.on('open-folder', (el) => { api.openPath(el.dataset.path); });
+    App.on('open-folder', (el) => App.call(api.openPath, el.dataset.path));
 
     App.on('version-more', (el) => {
         const v = App.state.versions.find((x) => x.id === el.dataset.id);
@@ -201,7 +223,7 @@
             body: `<div class="mini-list" style="gap:2px">
                 ${menuRow('play', '启动游戏', 'menu-launch', v.id)}
                 ${menuRow('settings', '版本设置', 'version-settings', v.id)}
-                ${menuRow('package', '模组管理', 'mods-manage', v.id)}
+                ${menuRow('package', '内容管理（模组 / 资源包 / 光影）', 'mods-manage', v.id)}
                 ${menuRow('folder', '打开游戏目录', 'open-folder', v.id, v.gameDir)}
                 ${menuRow('refresh', '校验并修复', 'verify-version', v.id)}
                 ${menuRow('copy', '重命名版本', 'rename-version', v.id)}
@@ -212,13 +234,13 @@
             row.onclick = () => {
                 m.close();
                 const action = App.actions[row.dataset.menu];
-                if (action) action(row, null);
+                if (action) Promise.resolve(action(row, null)).catch((e) => App.toast(e.message, 'error'));
             };
         });
     });
 
     function menuRow(iconName, text, action, id, path, style) {
-        return `<button class="btn btn-ghost" style="justify-content:flex-start;height:32px;width:100%;${style || ''}"
+        return `<button class="btn btn-ghost" style="justify-content:flex-start;height:34px;width:100%;${style || ''}"
             data-menu="${esc(action)}" data-id="${esc(id || '')}" data-path="${esc(path || '')}">
             ${I[iconName] || ''}<span>${esc(text)}</span></button>`;
     }
@@ -229,20 +251,19 @@
         const id = el.dataset.id;
         const ok = await App.confirm({ title: '校验并修复', text: `将检查「${id}」的所有游戏文件，缺失或损坏的文件会重新下载。`, okText: '开始校验' });
         if (!ok) return;
-        await api.verifyVersion(id);
+        await App.call(api.verifyVersion, id);
         App.toast('已开始校验，可在下方查看进度', 'success');
     });
 
     App.on('rename-version', async (el) => {
         const id = el.dataset.id;
-        const name = await App.prompt({ title: '重命名版本', hint: '版本目录名也会一起修改，请勿在游戏运行时操作。', value: id });
+        const name = await App.prompt({ title: '重命名版本', hint: '版本目录名也会一起修改，并自动同步继承关系。请勿在游戏运行时操作。', value: id });
         if (!name || name === id) return;
-        try {
-            await api.versionRename(id, name);
-            await App.refreshVersions();
-            App.selectVersion(name);
-            App.toast('已重命名', 'success');
-        } catch (e) { /* 已提示 */ }
+        const res = await App.call(api.versionRename, id, name);
+        App.clearIconCache();
+        await App.refreshVersions();
+        App.selectVersion(res?.id || name);
+        App.toast('已重命名为 ' + (res?.id || name), 'success');
     });
 
     App.on('delete-version', async (el) => {
@@ -253,7 +274,8 @@
             okText: '删除', danger: true,
         });
         if (!ok) return;
-        await api.versionDelete(id, false);
+        await App.call(api.versionDelete, id, false);
+        App.clearIconCache();
         await App.refreshVersions();
         App.renderPage();
         App.toast('版本已删除', 'success');
@@ -268,38 +290,41 @@
             [detail, settings, javaList] = await Promise.all([
                 api.versionDetail(id), api.versionSettingsGet(id), api.listJava(false),
             ]);
-        } catch (e) { return; }
-        const g = App.state.config;
+        } catch (e) {
+            App.toast('读取版本设置失败：' + e.message, 'error');
+            return;
+        }
+        const g = App.state.config || { java: { path: 'auto', maxMemory: 4096, gc: 'auto' }, launch: { width: 854, height: 480, username: 'Steve' } };
         const autoJava = g.java.path === 'auto';
+        const effectiveMem = settings.maxMemory ?? (g.java.memoryMode === 'auto' ? (App.state.info?.autoMemoryMb || 4096) : g.java.maxMemory);
         const javaOptions = [{ path: 'auto', label: '自动选择（推荐）' }, ...javaList.map((j) => ({ path: j.path, label: `Java ${j.major} · ${j.vendor || ''} ${j.is64 ? '64位' : '32位'}` }))];
         const body = `
-            <div class="tabs" style="margin-bottom:12px" data-vs-tabs>
-                <button class="tab active" data-tab="basic">${I.settings}基本</button>
-                <button class="tab" data-tab="java">${I.java}Java 与内存</button>
-                <button class="tab" data-tab="args">${I.terminal}高级参数</button>
+            <div class="tabs" style="margin-bottom:12px" data-vs-tabs role="tablist">
+                <button class="tab active" data-tab="basic" role="tab">${I.settings}基本</button>
+                <button class="tab" data-tab="java" role="tab">${I.java}Java 与内存</button>
+                <button class="tab" data-tab="args" role="tab">${I.terminal}高级参数</button>
             </div>
             <div data-vs-pane="basic">
                 <div class="field"><label>版本名称</label><div class="field-body"><b>${esc(id)}</b><span class="badge badge-blue">${esc(App.loaderName(detail.loader))}</span><span class="muted">${esc(detail.minecraftVersion || '')}</span></div></div>
-                <div class="field"><label>游戏目录</label><div class="field-body"><span class="muted" style="word-break:break-all;font-size:11px">${esc(detail.gameDir)}</span><button class="btn btn-sm" data-act="open-folder" data-path="${esc(detail.gameDir)}">打开</button></div></div>
+                <div class="field"><label>游戏目录</label><div class="field-body"><span class="muted selectable" style="word-break:break-all;font-size:11px">${esc(detail.gameDir)}</span><button class="btn btn-sm" data-act="open-folder" data-path="${esc(detail.gameDir)}">打开</button></div></div>
                 <div class="field"><label>版本隔离</label><div class="field-body">
                     <select class="select" data-f="isolation" style="width:220px">
-                        <option value="global" ${(settings.isolation || 'global') === 'global' ? 'selected' : ''}>关闭（共用 .minecraft）</option>
-                        <option value="version" ${settings.isolation === 'version' ? 'selected' : ''}>开启（使用版本独立目录）</option>
+                        <option value="global" ${(settings.isolation || detail.isolation || 'global') === 'global' ? 'selected' : ''}>关闭（共用 .minecraft）</option>
+                        <option value="version" ${(settings.isolation || detail.isolation) === 'version' ? 'selected' : ''}>开启（使用版本独立目录）</option>
                     </select>
                     <span class="field-hint">隔离后模组、存档、配置互不影响</span>
                 </div></div>
                 <div class="field"><label>窗口大小</label><div class="field-body">
-                    <input class="input" style="width:90px" data-f="width" type="number" value="${settings.width ?? g.launch.width}">
+                    <input class="input" style="width:90px" data-f="width" type="number" min="320" max="7680" value="${Number(settings.width ?? g.launch.width)}">
                     <span class="muted">×</span>
-                    <input class="input" style="width:90px" data-f="height" type="number" value="${settings.height ?? g.launch.height}">
+                    <input class="input" style="width:90px" data-f="height" type="number" min="240" max="4320" value="${Number(settings.height ?? g.launch.height)}">
                     <span class="field-hint">仅对支持的版本生效</span>
                 </div></div>
                 <div class="field"><label>离线用户名</label><div class="field-body">
-                    <input class="input" style="width:200px" data-f="username" value="${esc(settings.username || g.launch.username)}" placeholder="默认使用全局用户名">
+                    <input class="input" style="width:200px" data-f="username" value="${esc(settings.username || '')}" placeholder="留空使用当前账号 / 全局用户名">
                 </div></div>
-                <div class="field"><label>启动日志</label><div class="field-body">
-                    <span class="muted" style="font-size:11px">${esc(detail.logFile || '')}</span>
-                    <button class="btn btn-sm" data-act="version-log" data-id="${esc(id)}">查看日志</button>
+                <div class="field"><label>运行日志</label><div class="field-body">
+                    <button class="btn btn-sm" data-act="version-log" data-id="${esc(id)}">${I.terminal}查看该版本最新日志</button>
                 </div></div>
             </div>
             <div data-vs-pane="java" class="hidden">
@@ -310,19 +335,19 @@
                 </div></div>
                 <div class="field"><label>最大内存</label><div class="field-body">
                     <div class="range-row">
-                        <input type="range" min="1024" max="32768" step="256" value="${settings.maxMemory ?? g.java.maxMemory}" data-f="maxMemory" data-range>
-                        <span class="mem-value" data-mem-label>${settings.maxMemory ?? g.java.maxMemory} MB</span>
+                        <input type="range" min="1024" max="32768" step="256" value="${Number(effectiveMem)}" data-f="maxMemory" data-range>
+                        <span class="mem-value" data-mem-label>${Number(effectiveMem)} MB</span>
                     </div>
                 </div></div>
                 <div class="field"><label>垃圾回收器</label><div class="field-body">
                     <select class="select" data-f="gc" style="width:220px">
                         <option value="auto" ${(settings.gc || g.java.gc) === 'auto' ? 'selected' : ''}>自动</option>
                         <option value="g1" ${settings.gc === 'g1' ? 'selected' : ''}>G1GC（推荐）</option>
-                        <option value="zgc" ${settings.gc === 'zgc' ? 'selected' : ''}>ZGC（大内存）</option>
+                        <option value="zgc" ${settings.gc === 'zgc' ? 'selected' : ''}>ZGC（大内存，Java 15+）</option>
                         <option value="serial" ${settings.gc === 'serial' ? 'selected' : ''}>SerialGC（低内存）</option>
                     </select>
                 </div></div>
-                <div class="field"><label>版本要求</label><div class="field-body"><span class="muted">该版本建议 Java ${detail.javaVersion}，当前全局设置为 ${autoJava ? '自动选择' : esc(g.java.path)}</span></div></div>
+                <div class="field"><label>版本要求</label><div class="field-body"><span class="muted">该版本建议 Java ${esc(detail.javaVersion)}，当前全局设置为 ${autoJava ? '自动选择' : esc(g.java.path)}</span></div></div>
             </div>
             <div data-vs-pane="args" class="hidden">
                 <div class="field" style="align-items:flex-start"><label>自定义 JVM 参数</label><div class="field-body" style="flex-direction:column;align-items:stretch">
@@ -341,7 +366,7 @@
             footer: `<button class="btn btn-danger" data-del>${I.trash}删除版本</button>
                      <button class="btn" data-verify>${I.refresh}校验修复</button>
                      <span class="grow"></span>
-                     <button class="btn" data-cancel>取消</button>
+                     <button class="btn" data-close>取消</button>
                      <button class="btn btn-primary" data-save>保存设置</button>`,
             iconName: 'settings',
         });
@@ -357,186 +382,274 @@
                 if (label) label.textContent = r.value + ' MB';
             };
         });
-        m.body.querySelector('[data-del]').onclick = async () => {
+        m.footer.querySelector('[data-del]').onclick = () => {
             m.close();
             App.actions['delete-version']({ dataset: { id } });
         };
-        m.body.querySelector('[data-verify]').onclick = () => {
+        m.footer.querySelector('[data-verify]').onclick = () => {
             m.close();
             App.actions['verify-version']({ dataset: { id } });
         };
-        m.footer.querySelector('[data-cancel]').onclick = () => m.close();
         m.footer.querySelector('[data-save]').onclick = async () => {
             const patch = {};
             m.body.querySelectorAll('[data-f]').forEach((input) => {
                 if (input.type === 'range' || input.type === 'number') patch[input.dataset.f] = Number(input.value);
                 else patch[input.dataset.f] = input.value;
             });
-            await api.versionSettingsSet(id, patch);
-            m.close();
-            App.toast('版本设置已保存', 'success');
-            App.renderPage();
+            try {
+                await api.versionSettingsSet(id, patch);
+                await App.refreshVersions();
+                m.close();
+                App.toast('版本设置已保存', 'success');
+                App.renderPage();
+            } catch (e) {
+                App.toast('保存失败：' + e.message, 'error');
+            }
         };
     });
 
     App.on('version-log', async (el) => {
-        const lines = await api.logs(300);
-        const text = lines.map((l) => l.line).join('\n');
-        App.modal({
-            title: '启动器日志',
+        const id = el.dataset.id;
+        let file = null;
+        let text = '';
+        try {
+            if (id && api.readVersionLog) {
+                const res = await api.readVersionLog(id);
+                file = res?.file || null;
+                text = res?.text || '';
+            }
+            if (!text) {
+                const lines = await api.logs(300);
+                text = lines.map((l) => l.line).join('\n');
+            }
+        } catch (e) {
+            App.toast('读取日志失败：' + e.message, 'error');
+            return;
+        }
+        const m = App.modal({
+            title: file ? `游戏日志 · ${id}` : '启动器日志',
             wide: true,
-            body: `<div class="log-box" style="height:360px">${esc(text || '暂无日志')}</div>`,
+            iconName: 'terminal',
+            body: `
+                ${file ? `<div class="muted selectable" style="margin-bottom:6px;word-break:break-all">${esc(file)}</div>` : ''}
+                <div class="log-box" style="height:360px">${esc(text || '暂无日志')}</div>`,
             footer: `<button class="btn" data-open-log>${I.external}打开日志文件</button><span class="grow"></span><button class="btn btn-primary" data-close>关闭</button>`,
         });
-        const host = document.getElementById('modal-host');
-        const foot = host.querySelector('.modal-foot');
-        if (foot) {
-            foot.querySelector('[data-open-log]').onclick = () => api.openLog();
-            foot.querySelector('[data-close]').onclick = () => host.querySelector('.modal-mask').remove();
-        }
+        const box = m.body.querySelector('.log-box');
+        if (box) box.scrollTop = box.scrollHeight;
+        m.footer.querySelector('[data-open-log]').onclick = () => (file ? api.openPath(file) : api.openLog());
     });
 
-    /* --------------------------- 模组管理弹窗 --------------------------- */
+    /* --------------------------- 模组 / 内容管理弹窗 --------------------------- */
     App.on('mods-manage', async (el) => {
         const id = el.dataset.id || App.state.selectedVersion;
         if (!id) { App.toast('请先选择版本', 'warn'); return; }
+        let detail;
+        try {
+            detail = await api.versionDetail(id);
+        } catch (e) {
+            App.toast('读取版本信息失败：' + e.message, 'error');
+            return;
+        }
+        const gameDir = detail.gameDir;
         const m = App.modal({
             title: '内容管理 · ' + id,
             wide: true,
-            body: `<div class="tabs" style="margin-bottom:10px">
-                    <button class="tab active" data-mt="mods">${I.package}模组</button>
-                    <button class="tab" data-mt="resourcepacks">${I.image}资源包</button>
-                    <button class="tab" data-mt="shaderpacks">${I.sparkle}光影</button>
-                    <button class="tab" data-mt="datapacks">${I.database}数据包</button>
-                    <button class="tab" data-mt="saves">${I.save}存档</button>
+            body: `<div class="tabs" style="margin-bottom:10px" role="tablist">
+                    <button class="tab active" data-mt="mods" role="tab">${I.package}模组</button>
+                    <button class="tab" data-mt="resourcepacks" role="tab">${I.image}资源包</button>
+                    <button class="tab" data-mt="shaderpacks" role="tab">${I.sparkle}光影</button>
+                    <button class="tab" data-mt="datapacks" role="tab">${I.database}数据包</button>
+                    <button class="tab" data-mt="saves" role="tab">${I.save}存档</button>
                    </div>
                    <div data-mpane></div>`,
-            footer: `<button class="btn" data-open>${I.folder}打开文件夹</button>
+            footer: `<button class="btn" data-open>${I.folder}打开当前文件夹</button>
                      <button class="btn" data-install>${I.download}去下载</button>
                      <span class="grow"></span>
-                     <button class="btn btn-primary" data-done>完成</button>`,
+                     <button class="btn btn-primary" data-close>完成</button>`,
             iconName: 'package',
         });
         const pane = m.body.querySelector('[data-mpane]');
         let current = 'mods';
-        const gameDir = (await api.versionDetail(id)).gameDir;
+        let loadSeq = 0;
+        let modQuery = '';
+        let cachedMods = [];
+
+        function currentFolderPath() {
+            const sep = gameDir.includes('\\') ? '\\' : '/';
+            return gameDir.replace(/[\\/]+$/, '') + sep + current;
+        }
 
         async function loadPane(tab) {
             current = tab;
+            const seq = ++loadSeq;
             pane.innerHTML = `<div class="empty"><span class="spinner"></span> 正在读取…</div>`;
             try {
-                if (tab === 'mods') await renderMods();
-                else if (tab === 'resourcepacks') await renderSimple(await api.resourcePacks(id), 't', '资源包', 'resourcepacks');
-                else if (tab === 'shaderpacks') await renderSimple(await api.shaderPacks(id), 't', '光影包', 'shaderpacks');
-                else if (tab === 'datapacks') await renderDatapacks();
-                else if (tab === 'saves') await renderSaves(await api.saves(id));
+                if (tab === 'mods') {
+                    const list = await api.mods(id);
+                    if (seq !== loadSeq) return;
+                    cachedMods = list;
+                    drawMods();
+                } else if (tab === 'resourcepacks') {
+                    const list = await api.resourcePacks(id);
+                    if (seq !== loadSeq) return;
+                    renderSimple(list, '资源包');
+                } else if (tab === 'shaderpacks') {
+                    const list = await api.shaderPacks(id);
+                    if (seq !== loadSeq) return;
+                    renderSimple(list, '光影包');
+                } else if (tab === 'datapacks') {
+                    const list = await api.datapacks(id);
+                    if (seq !== loadSeq) return;
+                    renderDatapacks(list);
+                } else if (tab === 'saves') {
+                    const list = await api.saves(id);
+                    if (seq !== loadSeq) return;
+                    renderSaves(list);
+                }
             } catch (e) {
-                pane.innerHTML = `<div class="empty">读取失败：${esc(e.message)}</div>`;
+                if (seq === loadSeq) pane.innerHTML = `<div class="empty">读取失败：${esc(e.message)}</div>`;
             }
         }
 
-        async function renderMods() {
-            const list = await api.mods(id);
-            if (!list.length) {
-                pane.innerHTML = `<div class="empty"><b>还没有安装模组</b>点击下方「去下载」，或把 .jar 文件放进 mods 文件夹</div>`;
+        function drawMods() {
+            if (!cachedMods.length) {
+                pane.innerHTML = `<div class="empty"><b>还没有安装模组</b>点击下方「去下载」，或直接将 .jar 模组拖进窗口</div>`;
                 return;
             }
-            pane.innerHTML = `<div class="list">` + list.map((mod) => `
-                <div class="list-item">
-                    <div class="li-main">
-                        <div class="li-title">${esc(mod.name)} ${mod.version ? `<span class="badge badge-gray">${esc(mod.version)}</span>` : ''}
-                            ${mod.loader ? `<span class="badge ${mod.loader === 'fabric' ? 'badge-orange' : 'badge-blue'}">${esc(mod.loader)}</span>` : ''}
-                        </div>
-                        <div class="li-sub">${esc(mod.description || mod.file)}</div>
-                    </div>
-                    <div class="li-actions">
-                        <label class="switch" title="${mod.enabled ? '已启用' : '已禁用'}">
-                            <input type="checkbox" ${mod.enabled ? 'checked' : ''} data-toggle="${esc(mod.path)}">
-                            <i></i>
-                        </label>
-                        <button class="btn btn-sm btn-danger" data-delmod="${esc(mod.path)}">${I.trash}</button>
-                    </div>
-                </div>`).join('') + `</div>
-                <div class="muted" style="margin-top:8px">共 ${list.length} 个文件，关闭开关会重命名为 .disabled（游戏不再加载）</div>`;
+            const q = modQuery.toLowerCase();
+            const list = cachedMods.filter((mod) => !q || mod.name.toLowerCase().includes(q) || mod.file.toLowerCase().includes(q) || (mod.description || '').toLowerCase().includes(q));
+            const enabledCount = cachedMods.filter((x) => x.enabled).length;
+            pane.innerHTML = `
+                <div class="dl-toolbar" style="margin-bottom:8px">
+                    <div class="search-box">${I.search}<input class="input" data-mod-search placeholder="筛选模组…" value="${esc(modQuery)}" style="width:200px"></div>
+                    <span class="muted">已启用 ${enabledCount} / ${cachedMods.length}</span>
+                    <span class="grow"></span>
+                    <button class="btn btn-sm" data-batch-mod="enable">全部启用</button>
+                    <button class="btn btn-sm" data-batch-mod="disable">全部禁用</button>
+                </div>
+                <div class="list" style="max-height:340px;overflow:auto">
+                    ${list.length ? list.map((mod) => `
+                        <div class="list-item ${mod.enabled ? '' : 'is-disabled'}">
+                            <div class="li-main">
+                                <div class="li-title">${esc(mod.name)} ${mod.version ? `<span class="badge badge-gray">${esc(mod.version)}</span>` : ''}
+                                    ${mod.loader ? `<span class="badge ${mod.loader === 'fabric' ? 'badge-orange' : 'badge-blue'}">${esc(mod.loader)}</span>` : ''}
+                                </div>
+                                <div class="li-sub">${esc(mod.description || mod.file)}</div>
+                            </div>
+                            <div class="li-actions">
+                                <label class="switch" title="${mod.enabled ? '已启用' : '已禁用'}">
+                                    <input type="checkbox" ${mod.enabled ? 'checked' : ''} data-toggle="${esc(mod.path)}">
+                                    <i></i>
+                                </label>
+                                <button class="btn btn-sm btn-danger" data-delmod="${esc(mod.path)}" title="删除模组" aria-label="删除模组">${I.trash}</button>
+                            </div>
+                        </div>`).join('') : '<div class="empty">没有匹配的模组</div>'}
+                </div>
+                <div class="muted" style="margin-top:8px">关闭开关会重命名为 .disabled（游戏不再加载）</div>`;
+
+            const search = pane.querySelector('[data-mod-search]');
+            if (search) {
+                search.oninput = () => {
+                    modQuery = search.value.trim();
+                    const pos = search.selectionStart;
+                    drawMods();
+                    const next = pane.querySelector('[data-mod-search]');
+                    if (next) { next.focus(); next.setSelectionRange(pos, pos); }
+                };
+            }
+            pane.querySelectorAll('[data-batch-mod]').forEach((btn) => {
+                btn.onclick = async () => {
+                    const wantEnable = btn.dataset.batchMod === 'enable';
+                    const targets = cachedMods.filter((x) => x.enabled !== wantEnable);
+                    if (!targets.length) return;
+                    btn.disabled = true;
+                    for (const mod of targets) {
+                        try { await api.modToggle(mod.path); } catch { /* ignore */ }
+                    }
+                    await loadPane('mods');
+                    await App.refreshVersions();
+                    App.renderPage();
+                    App.toast(wantEnable ? '已全部启用' : '已全部禁用', 'success');
+                };
+            });
             pane.querySelectorAll('[data-toggle]').forEach((input) => {
                 input.onchange = async () => {
                     try {
                         await api.modToggle(input.dataset.toggle);
-                        await renderMods();
+                        await loadPane('mods');
+                        await App.refreshVersions();
+                        App.renderPage();
                         App.toast(input.checked ? '已启用' : '已禁用', 'success');
-                    } catch (e) { App.toast(e.message, 'error'); }
+                    } catch (e) {
+                        input.checked = !input.checked;
+                        App.toast(e.message, 'error');
+                    }
                 };
             });
             pane.querySelectorAll('[data-delmod]').forEach((btn) => {
                 btn.onclick = async () => {
                     const ok = await App.confirm({ title: '删除模组', text: '删除后无法恢复，确定继续？', danger: true, okText: '删除' });
                     if (!ok) return;
-                    await api.modDelete(btn.dataset.delmod);
-                    await renderMods();
+                    try {
+                        await api.modDelete(btn.dataset.delmod);
+                        await loadPane('mods');
+                        await App.refreshVersions();
+                        App.renderPage();
+                        App.toast('已删除模组', 'success');
+                    } catch (e) { App.toast(e.message, 'error'); }
                 };
             });
         }
 
-        async function renderSimple(list, unused, label, folder) {
+        function renderSimple(list, label) {
             if (!list.length) {
-                pane.innerHTML = `<div class="empty"><b>暂无${label}</b>可前往下载页安装</div>`;
+                pane.innerHTML = `<div class="empty"><b>暂无${esc(label)}</b>可前往下载页安装</div>`;
                 return;
             }
-            pane.innerHTML = `<div class="list">` + list.map((p) => `
+            pane.innerHTML = `<div class="list" style="max-height:360px;overflow:auto">` + list.map((p) => `
                 <div class="list-item">
                     <div class="li-main">
-                        <div class="li-title">${esc(p.description || p.file)} ${p.format ? `<span class="badge badge-gray">格式 ${p.format}</span>` : ''}</div>
+                        <div class="li-title">${esc(p.description || p.file)} ${p.format ? `<span class="badge badge-gray">格式 ${esc(p.format)}</span>` : ''}</div>
                         <div class="li-sub">${esc(p.file)}${p.size ? ' · ' + App.fmtBytes(p.size) : ''}</div>
                     </div>
                     <div class="li-actions">
-                        <button class="btn btn-sm" data-open-item="${esc(p.path)}">${I.folder}</button>
-                        <button class="btn btn-sm btn-danger" data-del-item="${esc(p.path)}">${I.trash}</button>
+                        <button class="btn btn-sm" data-open-item="${esc(p.path)}" title="在文件管理器中显示" aria-label="打开位置">${I.folder}</button>
                     </div>
                 </div>`).join('') + `</div>`;
             bindItemActions();
         }
 
-        async function renderDatapacks() {
-            const list = await api.datapacks(id);
+        function renderDatapacks(list) {
             if (!list.length) {
                 pane.innerHTML = `<div class="empty"><b>暂无数据包</b>数据包也可以放到存档的 datapacks 文件夹中</div>`;
                 return;
             }
-            pane.innerHTML = `<div class="list">` + list.map((p) => `
+            pane.innerHTML = `<div class="list" style="max-height:360px;overflow:auto">` + list.map((p) => `
                 <div class="list-item">
                     <div class="li-main"><div class="li-title">${esc(p.file)}</div><div class="li-sub">${p.isDir ? '文件夹' : App.fmtBytes(p.size)}</div></div>
                     <div class="li-actions">
-                        <button class="btn btn-sm" data-open-item="${esc(p.path)}">${I.folder}</button>
-                        <button class="btn btn-sm btn-danger" data-del-item="${esc(p.path)}">${I.trash}</button>
+                        <button class="btn btn-sm" data-open-item="${esc(p.path)}" title="在文件管理器中显示" aria-label="打开位置">${I.folder}</button>
                     </div>
                 </div>`).join('') + `</div>`;
             bindItemActions();
         }
 
-        async function renderSaves(list) {
+        function renderSaves(list) {
             if (!list.length) {
                 pane.innerHTML = `<div class="empty"><b>暂无存档</b>进入游戏创建一个世界后会显示在这里</div>`;
                 return;
             }
-            pane.innerHTML = `<div class="list">` + list.map((s) => `
+            pane.innerHTML = `<div class="list" style="max-height:360px;overflow:auto">` + list.map((s) => `
                 <div class="list-item">
-                    <div class="li-main"><div class="li-title">${esc(s.name)}</div><div class="li-sub">${App.timeAgo(s.mtime)}</div></div>
-                    <div class="li-actions"><button class="btn btn-sm" data-open-item="${esc(s.path)}">${I.folder}</button></div>
+                    <div class="li-main"><div class="li-title">${esc(s.name)} ${s.hasDatapacks ? '<span class="badge badge-blue">含数据包</span>' : ''}</div><div class="li-sub">${App.timeAgo(s.mtime)}</div></div>
+                    <div class="li-actions"><button class="btn btn-sm" data-open-item="${esc(s.path)}" title="打开存档目录" aria-label="打开存档目录">${I.folder}</button></div>
                 </div>`).join('') + `</div>`;
             bindItemActions();
         }
 
         function bindItemActions() {
-            pane.querySelectorAll('[data-open-item]').forEach((b) => { b.onclick = () => api.openPath(b.dataset.openItem); });
-            pane.querySelectorAll('[data-del-item]').forEach((b) => {
-                b.onclick = async () => {
-                    const ok = await App.confirm({ title: '删除', text: '确定删除该文件？', danger: true, okText: '删除' });
-                    if (!ok) return;
-                    // 无专用接口时用 shell 删除：通过 mods:delete 通用接口
-                    await api.modDelete(b.dataset.delItem).catch((e) => App.toast(e.message, 'error'));
-                    await loadPane(current);
-                };
-            });
+            pane.querySelectorAll('[data-open-item]').forEach((b) => { b.onclick = () => api.openPath(b.dataset.openItem).catch((e) => App.toast(e.message, 'error')); });
         }
 
         m.body.querySelectorAll('[data-mt]').forEach((tab) => {
@@ -545,19 +658,22 @@
                 await loadPane(tab.dataset.mt);
             };
         });
-        m.footer.querySelector('[data-open]').onclick = () => api.openPath(gameDir);
-        m.footer.querySelector('[data-done]').onclick = () => m.close();
+        m.footer.querySelector('[data-open]').onclick = async () => {
+            const sub = currentFolderPath();
+            try { await api.openPath(sub); } catch { api.openPath(gameDir).catch(() => {}); }
+        };
         m.footer.querySelector('[data-install]').onclick = () => {
             m.close();
             App.state.download.targetVersion = id;
+            const tabMap = { mods: 'mod', resourcepacks: 'resourcepack', shaderpacks: 'shader', datapacks: 'datapack', saves: 'mod' };
+            App.state.download.tab = tabMap[current] || 'mod';
             App.setPage('download');
         };
         await loadPane('mods');
     });
 
-    /* --------------------------- 导入整合包 --------------------------- */
-    App.on('import-modpack', async () => {
-        const file = await api.chooseFile({ title: '选择整合包文件', filters: [{ name: '整合包', extensions: ['zip', 'mrpack'] }] });
+    /* --------------------------- 导入整合包（按钮 / 拖拽 / 双击 .mrpack 共用） --------------------------- */
+    async function importModpackFile(file) {
         if (!file) return;
         let info;
         try {
@@ -568,14 +684,14 @@
         }
         const kindText = { mrpack: 'Modrinth 整合包', curseforge: 'CurseForge 整合包', generic: '通用压缩包' }[info.kind] || '整合包';
         let baseVersion = info.mcVersion || '';
-        const needBase = info.kind === 'generic' && !baseVersion;
+        const needBase = !baseVersion;
         if (needBase && !App.state.versions.length) {
-            App.toast('请先安装一个原版游戏版本，再导入该整合包', 'warn', 4000);
+            App.toast('压缩包未声明游戏版本，请先安装一个原版游戏版本再导入', 'warn', 4500);
             return;
         }
         const options = App.state.versions.map((v) => `<option value="${esc(v.id)}" ${v.id === App.state.selectedVersion ? 'selected' : ''}>${esc(v.id)}（Minecraft ${esc(v.mcVersion || '?')}）</option>`).join('');
-        const ok = await new Promise((resolve) => {
-            let confirmed = false;
+        const confirmed = await new Promise((resolve) => {
+            let ok = false;
             const m = App.modal({
                 title: '安装整合包',
                 narrow: true,
@@ -589,25 +705,27 @@
                     ${needBase ? `<div class="field" style="margin-top:8px"><label>基础版本</label><div class="field-body">
                         <select class="select" style="flex:1" data-base>${options}</select>
                     </div></div><div class="field-hint">压缩包未声明游戏版本，请选择它基于的已安装版本</div>` : ''}
+                    ${info.kind === 'curseforge' ? `<div class="account-note" style="margin-top:8px">${I.check}<span>免 API Key 自动从 CurseForge 官网接口下载模组；个别禁止第三方下载的文件会在结束后提示。</span></div>` : ''}
                     <div class="field-hint" style="margin-top:8px">安装后会创建一个独立的隔离版本，不会影响现有存档与模组。</div>`,
                 footer: `<button class="btn" data-close>取消</button><button class="btn btn-primary" data-ok>${I.download}开始安装</button>`,
-                onClose: () => resolve(confirmed ? baseVersion : null),
+                onClose: () => resolve(ok),
             });
             const sel = m.body.querySelector('[data-base]');
-            m.footer.querySelector('[data-close]').onclick = () => m.close();
             m.footer.querySelector('[data-ok]').onclick = () => {
                 if (sel) baseVersion = sel.value;
-                confirmed = true;
+                ok = true;
                 m.close();
             };
         });
-        if (!ok) return;
-        const res = await api.installModpackFile({ file, name: info.name, baseVersion: baseVersion || undefined });
+        if (!confirmed) return;
+        await App.call(api.installModpackFile, { file, name: info.name, baseVersion: baseVersion || undefined });
         App.toast(`已开始安装「${info.name}」，可在下方查看进度`, 'success');
-        if (res?.info?.kind === 'curseforge') {
-            setTimeout(() => App.toast('CurseForge 整合包的模组需要 API Key 才能自动下载，可在设置中填写', 'warn', 6000), 800);
-        }
+    }
+
+    App.on('import-modpack', async () => {
+        const file = await api.chooseFile({ title: '选择整合包文件', filters: [{ name: '整合包', extensions: ['zip', 'mrpack'] }] });
+        if (file) await importModpackFile(file);
     });
 
-    window.HomePage = { render };
+    window.HomePage = { render, importModpackFile };
 })();

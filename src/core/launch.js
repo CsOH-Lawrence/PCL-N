@@ -37,13 +37,51 @@ function replaceVars(value, vars) {
     return String(value).replace(/\$\{([^}]+)\}/g, (m, key) => (vars[key] !== undefined ? vars[key] : m));
 }
 
-function pickGcArgs(mode, memoryMb) {
-    if (mode === 'g1' || (mode === 'auto' && memoryMb >= 4096)) {
-        return ['-XX:+UseG1GC', '-XX:G1NewSizePercent=20', '-XX:G1ReservePercent=20', '-XX:MaxGCPauseMillis=50', '-XX:G1HeapRegionSize=32M'];
+/** 支持带引号或内嵌引号（如 -Dfoo="bar baz"）的参数拆分 */
+function splitArgs(input) {
+    const out = [];
+    let cur = '';
+    let quote = null;
+    const s = String(input || '');
+    for (let i = 0; i < s.length; i++) {
+        const ch = s[i];
+        if (quote) {
+            if (ch === quote) quote = null;
+            else cur += ch;
+        } else if (ch === '"' || ch === "'") {
+            quote = ch;
+        } else if (/\s/.test(ch)) {
+            if (cur) { out.push(cur); cur = ''; }
+        } else {
+            cur += ch;
+        }
     }
-    if (mode === 'zgc') return ['-XX:+UseZGC'];
+    if (cur) out.push(cur);
+    return out;
+}
+
+/** 脱敏启动命令中的访问令牌，防止写入日志泄漏正版会话 */
+function redactArgs(args) {
+    const out = [];
+    const sensitiveFlags = new Set(['--accessToken', '--session', '--clientId']);
+    for (let i = 0; i < args.length; i++) {
+        const a = args[i];
+        out.push(a);
+        if (sensitiveFlags.has(a) && i + 1 < args.length) {
+            out.push('***REDACTED***');
+            i++;
+        }
+    }
+    return out;
+}
+
+function pickGcArgs(mode, memoryMb, javaMajor) {
+    if (mode === 'zgc' && javaMajor >= 15) return ['-XX:+UseZGC'];
     if (mode === 'serial' || (mode === 'auto' && memoryMb < 2048)) return ['-XX:+UseSerialGC'];
-    return ['-XX:+UseG1GC', '-XX:G1NewSizePercent=20', '-XX:G1ReservePercent=20', '-XX:MaxGCPauseMillis=50'];
+    if (mode === 'g1' || (mode === 'auto' && memoryMb >= 4096)) {
+        return ['-XX:+UnlockExperimentalVMOptions', '-XX:+UseG1GC', '-XX:G1NewSizePercent=20', '-XX:G1ReservePercent=20', '-XX:MaxGCPauseMillis=50', '-XX:G1HeapRegionSize=32M'];
+    }
+    return ['-XX:+UnlockExperimentalVMOptions', '-XX:+UseG1GC', '-XX:G1NewSizePercent=20', '-XX:G1ReservePercent=20', '-XX:MaxGCPauseMillis=50'];
 }
 
 /**
@@ -84,9 +122,9 @@ async function buildLaunchCommand(versionId, opts = {}) {
         throw err;
     }
 
-    // 2) 依赖库 & 客户端 jar
+    // 2) 依赖库 & 客户端 jar（子/加载器在前，父/原版在后，与 resolveLibraries 去重一致）
     const allLibs = [];
-    for (const raw of [...chain].reverse()) if (Array.isArray(raw.libraries)) allLibs.push(...raw.libraries);
+    for (const raw of chain) if (Array.isArray(raw.libraries)) allLibs.push(...raw.libraries);
     const resolved = resolveLibraries(allLibs, { features: json.features || {} });
     const jarId = json.jar && json.jar !== versionId ? json.jar : (chain.find((c) => c.downloads?.client?.url)?.id || versionId);
     const jarPath = path.join(versionDir(jarId), jarId + '.jar');
@@ -152,8 +190,7 @@ async function buildLaunchCommand(versionId, opts = {}) {
     const jvmArgs = [];
     jvmArgs.push(`-Xmx${memory}M`, `-Xms${minMemory}M`);
     if (java.is64 || java.major <= 8) {
-        if (java.major >= 9) jvmArgs.push('-XX:+UnlockExperimentalVMOptions');
-        jvmArgs.push(...pickGcArgs(settings.gc, memory));
+        jvmArgs.push(...pickGcArgs(settings.gc, memory, java.major));
     }
     jvmArgs.push(
         `-Djava.library.path=${natDir}`,
@@ -162,18 +199,18 @@ async function buildLaunchCommand(versionId, opts = {}) {
         `-Dfile.encoding=UTF-8`,
         `-Dstdout.encoding=UTF-8`,
         `-Dstderr.encoding=UTF-8`,
+        `-Dlog4j2.formatMsgNoLookups=true`,
         `-Dminecraft.api.env=official`,
         `-Dminecraft.api.auth.host=https://authserver.mojang.com`,
         `-Dminecraft.api.account.host=https://api.mojang.com`,
         `-Dminecraft.api.session.host=https://session.minecraft.net`,
         `-Dminecraft.api.services.host=https://api.minecraftservices.com`,
     );
-    // log4j 漏洞防护 + 日志配置
+    // log4j 日志配置（1.12+）
     if (json.logging?.client?.argument && json.logging.client.file?.id) {
-        const logFile = path.join(paths.assetsDir, 'log_configs', json.logging.client.file.id);
+        const logFile = path.join(paths.assetsDir, 'log_configs', path.basename(json.logging.client.file.id));
         if (isFile(logFile)) jvmArgs.push(json.logging.client.argument.replace('${path}', logFile));
     }
-    if (json.logging?.client?.argument?.includes('log4j')) jvmArgs.push('-Dlog4j2.formatMsgNoLookups=true');
 
     // 版本 JSON 自带的 jvm 参数（如 1.17+ 的 -Dos.name / --add-opens）
     if (Array.isArray(json.arguments?.jvm)) {
@@ -190,12 +227,17 @@ async function buildLaunchCommand(versionId, opts = {}) {
         }
     }
 
+    // macOS 老版本（无 json.arguments.jvm）需要 -XstartOnFirstThread 才能初始化 LWJGL
+    if (process.platform === 'darwin' && !jvmArgs.includes('-XstartOnFirstThread')) {
+        jvmArgs.push('-XstartOnFirstThread');
+    }
+
     // -cp / mainClass 由版本 JSON 提供，若缺失则补充
     if (!jvmArgs.some((a) => a === '-cp' || a === '-classpath')) {
         jvmArgs.push('-cp', classpath.join(process.platform === 'win32' ? ';' : ':'));
     }
     if (settings.extraJvmArgs) {
-        for (const a of settings.extraJvmArgs.match(/"[^"]*"|\S+/g) || []) jvmArgs.push(a.replace(/^"|"$/g, ''));
+        jvmArgs.push(...splitArgs(settings.extraJvmArgs));
     }
     if (opts.nativeDebug) jvmArgs.push('-Dorg.lwjgl.util.Debug=true');
 
@@ -222,13 +264,14 @@ async function buildLaunchCommand(versionId, opts = {}) {
     if (!gameArgs.includes('--height')) gameArgs.push('--height', String(settings.height || 480));
     if (settings.fullscreen && !gameArgs.includes('--fullscreen')) gameArgs.push('--fullscreen');
     if (settings.extraGameArgs) {
-        for (const a of settings.extraGameArgs.match(/"[^"]*"|\S+/g) || []) gameArgs.push(a.replace(/^"|"$/g, ''));
+        gameArgs.push(...splitArgs(settings.extraGameArgs));
     }
 
     const mainClass = json.mainClass;
     if (!mainClass) throw new Error('版本 JSON 缺少 mainClass，无法启动');
 
     const args = [...jvmArgs, mainClass, ...gameArgs];
+    const safeArgs = redactArgs(args);
     return {
         java,
         args,
@@ -241,8 +284,20 @@ async function buildLaunchCommand(versionId, opts = {}) {
         minecraftVersion: desc.minecraftVersion,
         requiredMajor,
         account: creds.account || null,
-        commandLine: `"${java.path}" ${args.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ')}`,
+        commandLine: `"${java.path}" ${safeArgs.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ')}`,
     };
+}
+
+/** Windows 长命令行（大型整合包 classpath > 24KB）使用 Java 9+ @argfile 避免 32KB 限制 */
+function prepareSpawnArgs(cmd) {
+    if (process.platform !== 'win32' || cmd.java.major < 9) return { spawnArgs: cmd.args, argFile: null };
+    const totalLen = cmd.args.reduce((s, a) => s + a.length + 3, cmd.java.path.length + 4);
+    if (totalLen < 24000) return { spawnArgs: cmd.args, argFile: null };
+    const argFile = path.join(paths.cacheDir, `launch-args-${process.pid}-${Date.now()}.txt`);
+    const escaped = cmd.args.map((a) => '"' + String(a).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"').join('\n');
+    fs.mkdirSync(paths.cacheDir, { recursive: true });
+    fs.writeFileSync(argFile, escaped, 'utf8');
+    return { spawnArgs: ['@' + argFile], argFile };
 }
 
 /** 启动游戏 */
@@ -250,89 +305,156 @@ async function launch(versionId, opts = {}) {
     if (running) throw new Error(`游戏已经在运行（${running.id}），请先关闭`);
     if (launching) throw new Error('正在启动中，请稍候');
     launching = true;
+    const { StringDecoder } = require('string_decoder');
     let cmd;
+    let logFile;
+    let stream = null;
+    let child;
+    let argFile = null;
+    const startedAt = Date.now();
     try {
-        cmd = await buildLaunchCommand(versionId, opts);
+        cmd = opts.preparedCmd || await buildLaunchCommand(versionId, opts);
+        const logDir = path.join(cmd.gameDir, 'logs');
+        await ensureDirAsync(logDir);
+        logFile = path.join(logDir, `pcln-${timestamp()}.log`);
+        stream = fs.createWriteStream(logFile, { flags: 'a' });
+        stream.on('error', (err) => log.warn('游戏日志写入失败', err));
+
+        log.info(`启动 ${versionId}，Java ${cmd.java.version} (${cmd.java.path})`);
+        log.info('启动命令: ' + cmd.commandLine.split(' ').slice(0, 8).join(' ') + ' ...');
+        stream.write(`[PCLN] 启动命令: ${cmd.commandLine}\n`);
+
+        const prepared = prepareSpawnArgs(cmd);
+        argFile = prepared.argFile;
+        const closeAfterLaunch = config.get().ui?.closeAfterLaunch === 'close';
+        let spawnStdio = ['ignore', 'pipe', 'pipe'];
+        let detachedFd = null;
+        if (closeAfterLaunch) {
+            // 关闭启动器时脱离进程并把输出直接重定向到日志文件，避免退出触发 SIGPIPE
+            detachedFd = fs.openSync(logFile, 'a');
+            spawnStdio = ['ignore', detachedFd, detachedFd];
+        }
+        child = spawn(cmd.java.path, prepared.spawnArgs, {
+            cwd: cmd.cwd,
+            windowsHide: false,
+            detached: closeAfterLaunch,
+            stdio: spawnStdio,
+            env: (() => { const e = { ...process.env }; delete e.JAVA_TOOL_OPTIONS; delete e._JAVA_OPTIONS; return e; })(),
+        });
+        if (detachedFd !== null) {
+            try { fs.closeSync(detachedFd); } catch { /* ignore */ }
+            child.unref();
+        }
+        running = { id: versionId, child, startedAt, logFile, cmd, killedByUser: false };
     } catch (e) {
-        launching = false;
+        if (stream) { try { stream.end(); } catch { /* ignore */ } }
+        if (argFile) { try { fs.unlinkSync(argFile); } catch { /* ignore */ } }
         throw e;
+    } finally {
+        launching = false;
     }
-    const logDir = path.join(cmd.gameDir, 'logs');
-    await ensureDirAsync(logDir);
-    const logFile = path.join(logDir, `pcln-${timestamp()}.log`);
-    const stream = fs.createWriteStream(logFile, { flags: 'a' });
-
-    log.info(`启动 ${versionId}，Java ${cmd.java.version} (${cmd.java.path})`);
-    log.info('启动命令: ' + cmd.commandLine.split(' ').slice(0, 8).join(' ') + ' ...');
-    stream.write(`[PCLN] 启动命令: ${cmd.commandLine}\n`);
-
-    const child = spawn(cmd.java.path, cmd.args, {
-        cwd: cmd.cwd,
-        windowsHide: false,
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: (() => { const e = { ...process.env }; delete e.JAVA_TOOL_OPTIONS; delete e._JAVA_OPTIONS; return e; })(),
-    });
-
-    running = { id: versionId, child, startedAt: Date.now(), logFile, cmd };
-    launching = false;
     config.setVersionSettings(versionId, { lastPlayed: new Date().toISOString() });
 
     const emit = (line, stream_) => bus.emit('log', { versionId, line, stream: stream_ });
-
-    const handle = (data, s) => {
-        const text = String(data);
-        stream.write(text);
-        for (const line of text.split(/\r?\n/)) if (line.trim()) emit(line, s);
+    let streamClosed = false;
+    const writeSafe = (text) => {
+        if (!streamClosed && stream && !stream.writableEnded) {
+            try { stream.write(text); } catch { /* ignore */ }
+        }
     };
-    child.stdout.on('data', (d) => handle(d, 'stdout'));
-    child.stderr.on('data', (d) => handle(d, 'stderr'));
+
+    const makeChunkHandler = (s) => {
+        const decoder = new StringDecoder('utf8');
+        let pending = '';
+        return {
+            push(data) {
+                const text = decoder.write(data);
+                writeSafe(text);
+                pending += text;
+                const lines = pending.split(/\r?\n/);
+                pending = lines.pop() || '';
+                for (const line of lines) if (line.trim()) emit(line, s);
+            },
+            flush() {
+                const rest = pending + decoder.end();
+                if (rest.trim()) {
+                    writeSafe(rest);
+                    emit(rest.trim(), s);
+                }
+                pending = '';
+            },
+        };
+    };
+    const stdoutHandler = makeChunkHandler('stdout');
+    const stderrHandler = makeChunkHandler('stderr');
+    if (child.stdout) child.stdout.on('data', (d) => stdoutHandler.push(d));
+    if (child.stderr) child.stderr.on('data', (d) => stderrHandler.push(d));
 
     return new Promise((resolve) => {
         let done = false;
+        const cleanupArgFile = () => {
+            if (argFile) { try { fs.unlinkSync(argFile); } catch { /* ignore */ } argFile = null; }
+        };
         const finish = async (code, signal) => {
             if (done) return;
             done = true;
-            const duration = Date.now() - running.startedAt;
-            const crashed = code !== 0 && duration > 5000 && code !== null;
+            stdoutHandler.flush();
+            stderrHandler.flush();
+            const killed = !!running?.killedByUser;
+            const duration = Date.now() - startedAt;
+            const crashed = !killed && ((code !== 0 && code !== null) || !!signal);
             const result = {
-                versionId, code, signal, duration, crashed,
+                versionId, code, signal, duration, crashed, killed,
                 logFile,
                 crashReport: null,
                 analysis: null,
             };
-            try {
-                const crash = await findCrashReport(cmd.gameDir);
-                if (crash) {
-                    result.crashReport = crash.path;
-                    const analyzer = require('./crash').analyzeFile;
-                    result.analysis = await analyzer(crash.path);
-                }
-            } catch (e) { log.warn('崩溃报告分析失败', e); }
-            stream.end();
+            streamClosed = true;
+            if (stream && !stream.writableEnded) {
+                await new Promise((r) => stream.end(r));
+            }
+            cleanupArgFile();
+            if (crashed) {
+                try {
+                    const crash = await findCrashReport(cmd.gameDir, startedAt);
+                    if (crash) {
+                        result.crashReport = crash.path;
+                        const analyzer = require('./crash').analyzeFile;
+                        result.analysis = await analyzer(crash.path);
+                    } else {
+                        const analyzer = require('./crash').analyzeFile;
+                        result.analysis = await analyzer(logFile);
+                    }
+                } catch (e) { log.warn('崩溃报告分析失败', e); }
+            }
             running = null;
             bus.emit('exit', result);
             log.info(`游戏退出，代码 ${code}`);
             resolve(result);
         };
-        child.on('exit', (code, signal) => finish(code, signal));
+        child.on('close', (code, signal) => finish(code, signal));
         child.on('error', (err) => {
             log.error('启动失败', err);
             if (done) return;
             done = true;
-            stream.end();
+            streamClosed = true;
+            if (stream && !stream.writableEnded) try { stream.end(); } catch { /* ignore */ }
+            cleanupArgFile();
             running = null;
-            resolve({ versionId, code: -1, signal: null, crashed: true, error: err.message, logFile, crashReport: null, analysis: null });
+            const errResult = { versionId, code: -1, signal: null, duration: Date.now() - startedAt, crashed: true, error: err.message, logFile, crashReport: null, analysis: null };
+            bus.emit('exit', errResult);
+            resolve(errResult);
         });
         setTimeout(() => {
             if (running && running.child === child) {
-                bus.emit('started', { versionId, pid: child.pid, logFile, startedAt: Date.now() });
+                bus.emit('started', { versionId, pid: child.pid, logFile, startedAt });
             }
         }, 300);
     });
 }
 
-/** 查找最新的崩溃报告 */
-async function findCrashReport(gameDir) {
+/** 查找本次启动之后生成的最新崩溃报告 */
+async function findCrashReport(gameDir, sinceMs = 0) {
     const dir = path.join(gameDir, 'crash-reports');
     if (!isDir(dir)) return null;
     const entries = await listDir(dir);
@@ -341,7 +463,7 @@ async function findCrashReport(gameDir) {
         mtime: (() => { try { return fs.statSync(path.join(dir, e.name)).mtimeMs; } catch { return 0; } })(),
     })).sort((a, b) => b.mtime - a.mtime);
     if (!reports.length) return null;
-    // 只认 10 分钟内生成的报告
+    if (sinceMs > 0 && reports[0].mtime < sinceMs - 2000) return null;
     if (Date.now() - reports[0].mtime > 10 * 60 * 1000) return null;
     return reports[0];
 }
@@ -352,8 +474,9 @@ function getRunning() {
 
 function killRunning() {
     if (!running) return false;
+    running.killedByUser = true;
     try { running.child.kill(); } catch { /* ignore */ }
     return true;
 }
 
-module.exports = { buildLaunchCommand, launch, getRunning, killRunning, offlineUuid, bus, findCrashReport };
+module.exports = { buildLaunchCommand, launch, getRunning, killRunning, offlineUuid, bus, findCrashReport, splitArgs, redactArgs };
