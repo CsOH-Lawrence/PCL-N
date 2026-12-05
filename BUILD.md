@@ -81,7 +81,7 @@ git tag -a v1.0.1 -m "v1.0.1" && git push origin v1.0.1
 gh workflow run build.yml --ref main
 ```
 
-工作流在 `.github/workflows/build.yml`，会分别在 `windows-latest` / `macos-14` / `ubuntu-latest`
+工作流在 `.github/workflows/build.yml`，会分别在 `windows-latest` / `macos-latest` / `ubuntu-latest`
 上产出 `PCL-N-windows-x64`、`PCL-N-macos-universal`、`PCL-N-linux-x64` 三个 artifact。
 
 ### 从 Actions 下载产物
